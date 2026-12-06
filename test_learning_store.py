@@ -8,6 +8,28 @@ import learning_store
 
 
 class LearningStoreHistoryTests(unittest.TestCase):
+    def test_checkpoint_batch_is_atomic_and_preserves_unrelated_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            previous_path=learning_store.SQLITE_PATH
+            learning_store.SQLITE_PATH=Path(folder)/"learning.sqlite3"
+            try:
+                old={"scan_id":"old","ticker":"OLD","rank":1,"epoch":100}
+                learning_store.upsert(old)
+                def batch():
+                    return [{"scan_id":"fixed","ticker":f"T{i}","rank":i+1,"epoch":200,
+                             "record_type":"scheduled_checkpoint"} for i in range(10)]
+                invalid=batch()
+                invalid[-1]["ticker"]=None
+                with self.assertRaises(sqlite3.IntegrityError):
+                    learning_store.upsert_many(invalid)
+                self.assertEqual(learning_store.load(),[old])
+                learning_store.upsert_many(batch())
+                learning_store.upsert_many(batch())
+                self.assertEqual(learning_store.count("scheduled_checkpoint"),10)
+                self.assertIn(old,learning_store.load())
+            finally:
+                learning_store.SQLITE_PATH=previous_path
+
     def test_legacy_store_migrates_and_type_history_is_not_crowded_out(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"learning.sqlite3"

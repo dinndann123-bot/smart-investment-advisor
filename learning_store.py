@@ -103,17 +103,23 @@ def count(record_type=None):
     return int(row[0] or 0)
 
 def upsert(row):
-    initialize();sid=_signal_id(row);payload=json.dumps(row,ensure_ascii=False,separators=(",",":"))
-    record_type=str(row.get("record_type") or "scanner_signal")
-    args=(sid,row.get("scan_id"),row.get("ticker"),float(row.get("epoch") or 0),row.get("signal_time"),record_type,payload)
+    upsert_many([row])
+
+
+def upsert_many(rows):
+    args=[(_signal_id(row),row.get("scan_id"),row.get("ticker"),float(row.get("epoch") or 0),
+           row.get("signal_time"),str(row.get("record_type") or "scanner_signal"),
+           json.dumps(row,ensure_ascii=False,separators=(",",":"))) for row in rows]
+    if not args:return
+    initialize()
     if DATABASE_URL:
-        with _pg() as con:
-            con.execute("""INSERT INTO strategy_learning_signals(signal_id,scan_id,ticker,signal_epoch,signal_time,record_type,payload)
+        with _pg() as con, con.cursor() as cur:
+            cur.executemany("""INSERT INTO strategy_learning_signals(signal_id,scan_id,ticker,signal_epoch,signal_time,record_type,payload)
                 VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb) ON CONFLICT(signal_id) DO UPDATE
                 SET payload=EXCLUDED.payload,record_type=EXCLUDED.record_type,updated_at=NOW()""",args)
     else:
         with sqlite3.connect(SQLITE_PATH) as con:
-            con.execute("""INSERT INTO strategy_learning_signals(signal_id,scan_id,ticker,signal_epoch,signal_time,record_type,payload)
+            con.executemany("""INSERT INTO strategy_learning_signals(signal_id,scan_id,ticker,signal_epoch,signal_time,record_type,payload)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(signal_id) DO UPDATE
                 SET payload=excluded.payload,record_type=excluded.record_type,updated_at=CURRENT_TIMESTAMP""",args)
 
