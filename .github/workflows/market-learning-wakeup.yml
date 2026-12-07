@@ -7,22 +7,17 @@ on:
       - 'scheduled_learning.py'
       - '.github/workflows/market-learning-wakeup.yml'
   schedule:
-    # Wake ahead of each checkpoint, with an independent wake just after it.
-    - cron: '53 7 * * 1-5'
-      timezone: America/New_York
-    - cron: '2 8 * * 1-5'
-      timezone: America/New_York
-    - cron: '18,27,38,47 9 * * 1-5'
-      timezone: America/New_York
-    - cron: '8,17,53 10 * * 1-5'
-      timezone: America/New_York
-    - cron: '2 11 * * 1-5'
-      timezone: America/New_York
-    - cron: '23,32 13 * * 1-5'
-      timezone: America/New_York
-    # After the session, verify the stored daily coverage, not a live scan.
-    - cron: '23 16 * * 1-5'
-      timezone: America/New_York
+    # Explicit UTC for both New York UTC offsets. The app selects the real
+    # NY checkpoint and never backdates a missed capture. Earlier/redundant
+    # wakes allow for the GitHub queue and Render's cold start.
+    - cron: '42,52,57 11,12 * * 1-5'
+    - cron: '1 12,13 * * 1-5'
+    - cron: '7,16,22,26,34,41,46 13,14 * * 1-5'
+    - cron: '2,8,16,43,53,58 14,15 * * 1-5'
+    - cron: '2 15,16 * * 1-5'
+    - cron: '12,22,27,31 17,18 * * 1-5'
+    - cron: '23 20 * * 1-5'
+    - cron: '23 21 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -33,27 +28,72 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Wake scheduler and check capture
+      - name: Wake scheduler and verify the daily audit
         shell: bash
         env:
           RUN_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           base='https://smart-investment-advisor-yjtz.onrender.com'
-          # Cold startup can outlast one request. Capture is idempotent; do
-          # not spend its narrow window polling an unrelated full-market scan.
+          ny_day="$(TZ=America/New_York date +%F)"
+          ny_offset="$(TZ=America/New_York date +%z)"
+          ny_time="$(TZ=America/New_York date +%H%M)"
+          audit=false
+          case "${RUN_SCHEDULE:-}" in
+            '23 20 * * 1-5'|'23 21 * * 1-5')
+              if [[ "$RUN_SCHEDULE:$ny_offset" == '23 20 * * 1-5:-0400' ||
+                    "$RUN_SCHEDULE:$ny_offset" == '23 21 * * 1-5:-0500' ]]; then
+                audit=true
+              else
+                echo 'Skipping audit for the inactive New York offset.'
+                exit 0
+              fi
+              ;;
+            '')
+              ;; # Push and manual smoke checks may run at any time.
+            *)
+              # Do not wake the server outside capture windows. Times are
+              # checked on the runner, not assumed from a possibly late cron.
+              minutes=$((10#${ny_time:0:2} * 60 + 10#${ny_time:2:2}))
+              if ! (( (minutes >= 460 && minutes <= 483) ||
+                      (minutes >= 545 && minutes <= 588) ||
+                      (minutes >= 600 && minutes <= 618) ||
+                      (minutes >= 642 && minutes <= 663) ||
+                      (minutes >= 790 && minutes <= 813) )); then
+                echo "Scheduled wake arrived outside a New York capture window: $ny_time."
+                exit 0
+              fi
+              ;;
+          esac
+
           capture="$(curl --fail --silent --show-error --retry 2 --retry-delay 5 --max-time 65 \
             -X POST "$base/api/learning/capture-due")"
-          python -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d)); assert not d.get("checkpoint_due") or d.get("captured") is True, "due checkpoint was not saved"' <<<"$capture"
-          if [[ "$RUN_SCHEDULE" != '23 16 * * 1-5' ]]; then exit 0; fi
-          report="$(curl --fail --silent --show-error --max-time 90 "$base/api/learning/weekly-summary")"
-          NY_DAY="$(TZ=America/New_York date +%F)" python -c '
+          python -c '
+          import json, sys
+          d=json.load(sys.stdin)
+          print(json.dumps(d))
+          assert not d.get("checkpoint_due") or d.get("captured") is True, "due checkpoint was not saved"
+          if not d.get("checkpoint_due"):
+              print("Wake only; this request did not prove a capture.")
+          ' <<<"$capture"
+          if [[ "$audit" != true ]]; then exit 0; fi
+          report="$(curl --fail --silent --show-error --max-time 90 \
+            "$base/api/learning/weekly-summary?week_start=$ny_day&week_end=$ny_day")"
+          NY_DAY="$ny_day" python -c '
           import json, os, sys
-          c=json.loads(sys.argv[1]); w=json.load(sys.stdin)
+          c=json.loads(sys.argv[1]); w=json.load(sys.stdin); day=os.environ["NY_DAY"]
           assert w.get("calendar_source") == "alpaca_calendar", "market calendar unavailable"
-          today=next((r for r in w.get("per_session",[]) if r.get("trade_date")==os.environ["NY_DAY"]),None)
-          if today is not None:
-              print(json.dumps(today))
-              assert not c.get("missed_checkpoints"), "missed checkpoints: "+str(c.get("missed_checkpoints"))
-              assert today.get("fixed_minute_evaluated_15m",0)>0, "no regular-session evaluations"
+          assert w.get("week_start")==w.get("week_end")==day, "incorrect audit date"
+          sessions=w.get("per_session",[])
+          if w.get("status")=="no_market_sessions" and w.get("expected_sessions")==0 and not sessions:
+              print("No market session according to Alpaca calendar.")
+              sys.exit(0)
+          assert w.get("expected_sessions")==1 and len(sessions)==1 and sessions[0].get("trade_date")==day, "expected market session missing from report"
+          today=sessions[0]
+          saved=sorted(k for k,v in (c.get("last_capture") or {}).items() if v==day)
+          print(json.dumps({"trade_date":day,"saved_checkpoints":saved,"session":today}))
+          minimum={"08:00_pre_market","09:25_pre_open","09:45_post_open","10:15_intraday_ignition","11:00_intraday_ignition"}
+          assert not c.get("missed_checkpoints"), "missed checkpoints: "+str(c.get("missed_checkpoints"))
+          assert minimum.issubset(saved), "missing dated batches: "+str(sorted(minimum-set(saved)))
+          assert today.get("fixed_minute_evaluated_15m",0)>=10, "fewer than ten distinct regular-session 15-minute evaluations"
           ' "$capture" <<<"$report"
