@@ -129,6 +129,42 @@ class CheckpointReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('13:30_intraday_ignition',result['missed_checkpoints'])
         self.scanner.assert_not_awaited()
 
+    async def test_audit_does_not_fail_a_session_before_close(self):
+        report=await self.request('GET','session-audit?trade_date=2026-12-07')
+        self.assertEqual(report['status'],'session_not_closed')
+        self.assertNotIn('missing_checkpoints',report)
+
+    async def test_audit_uses_persisted_complete_ranked_batches(self):
+        self.assertTrue((await self.request('POST','capture-due'))['captured'])
+        self.now+=timedelta(minutes=17)
+        await self.request('GET','forward-validation')
+        self.now=datetime(2026,12,7,21,25,tzinfo=timezone.utc)
+        report=await self.request('GET','session-audit?trade_date=2026-12-07')
+        self.assertEqual(report['status'],'closed')
+        self.assertEqual(len(report['expected_checkpoints']),6)
+        self.assertIn('13:30_intraday_ignition',report['missing_checkpoints'])
+        self.assertEqual(report['batches'][0]['rows'],10)
+        self.assertEqual(report['fixed_minute_evaluated_15m'],9)
+        self.assertEqual(report['independent_fixed_minute_evaluated_15m'],9)
+        key=next(key for key in self.store.rows if key[1]=='T9')
+        self.store.rows[key]['ticker']='T8'
+        report=await self.request('GET','session-audit?trade_date=2026-12-07')
+        self.assertEqual(report['batches'],[])
+        self.assertEqual(len(report['missing_checkpoints']),6)
+
+    async def test_audit_calendar_early_close_does_not_expect_1330(self):
+        self.calendar[0]['close']='13:00'
+        self.now=datetime(2026,12,7,18,23,tzinfo=timezone.utc)
+        report=await self.request('GET','session-audit?trade_date=2026-12-07')
+        self.assertEqual(report['status'],'closed')
+        self.assertEqual(len(report['expected_checkpoints']),5)
+        self.assertNotIn('13:30_intraday_ignition',report['expected_checkpoints'])
+
+    async def test_audit_distinguishes_market_holiday(self):
+        self.calendar=[]
+        report=await self.request('GET','session-audit?trade_date=2026-12-07')
+        self.assertEqual(report['status'],'no_market_session')
+
     def test_same_wall_clock_in_winter_and_summer(self):
         for stamp in [datetime(2026,12,7,14,45,tzinfo=timezone.utc),
                       datetime(2026,7,6,13,45,tzinfo=timezone.utc)]:

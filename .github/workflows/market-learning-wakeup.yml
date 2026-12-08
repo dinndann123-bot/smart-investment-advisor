@@ -43,6 +43,10 @@ jobs:
             '23 20 * * 1-5'|'23 21 * * 1-5')
               if [[ "$RUN_SCHEDULE:$ny_offset" == '23 20 * * 1-5:-0400' ||
                     "$RUN_SCHEDULE:$ny_offset" == '23 21 * * 1-5:-0500' ]]; then
+                if (( 10#$ny_time < 1620 )); then
+                  echo "Not auditing before the local post-close window: $ny_day $ny_time."
+                  exit 0
+                fi
                 audit=true
               else
                 echo 'Skipping audit for the inactive New York offset.'
@@ -78,22 +82,20 @@ jobs:
           ' <<<"$capture"
           if [[ "$audit" != true ]]; then exit 0; fi
           report="$(curl --fail --silent --show-error --max-time 90 \
-            "$base/api/learning/weekly-summary?week_start=$ny_day&week_end=$ny_day")"
+            "$base/api/learning/session-audit?trade_date=$ny_day")"
           NY_DAY="$ny_day" python -c '
           import json, os, sys
-          c=json.loads(sys.argv[1]); w=json.load(sys.stdin); day=os.environ["NY_DAY"]
-          assert w.get("calendar_source") == "alpaca_calendar", "market calendar unavailable"
-          assert w.get("week_start")==w.get("week_end")==day, "incorrect audit date"
-          sessions=w.get("per_session",[])
-          if w.get("status")=="no_market_sessions" and w.get("expected_sessions")==0 and not sessions:
+          d=json.load(sys.stdin); day=os.environ["NY_DAY"]
+          assert d.get("trade_date")==day, "incorrect audit date"
+          if d.get("status")=="no_market_session" and d.get("calendar_source")=="alpaca_calendar":
               print("No market session according to Alpaca calendar.")
               sys.exit(0)
-          assert w.get("expected_sessions")==1 and len(sessions)==1 and sessions[0].get("trade_date")==day, "expected market session missing from report"
-          today=sessions[0]
-          saved=sorted(k for k,v in (c.get("last_capture") or {}).items() if v==day)
-          print(json.dumps({"trade_date":day,"saved_checkpoints":saved,"session":today}))
-          minimum={"08:00_pre_market","09:25_pre_open","09:45_post_open","10:15_intraday_ignition","11:00_intraday_ignition"}
-          assert not c.get("missed_checkpoints"), "missed checkpoints: "+str(c.get("missed_checkpoints"))
-          assert minimum.issubset(saved), "missing dated batches: "+str(sorted(minimum-set(saved)))
-          assert today.get("fixed_minute_evaluated_15m",0)>=10, "fewer than ten distinct regular-session 15-minute evaluations"
-          ' "$capture" <<<"$report"
+          assert d.get("status")=="closed", "audit requires a confirmed closed session: "+str(d.get("status"))
+          storage=d.get("storage") or {}
+          assert storage.get("durable") is True and storage.get("connected") is True, "durable storage unavailable"
+          print(json.dumps({k:d[k] for k in ("trade_date","expected_checkpoints","missing_checkpoints","batches","fixed_minute_evaluated_15m","independent_fixed_minute_evaluated_15m")}))
+          expected=set(d.get("expected_checkpoints",[]))
+          saved={b["checkpoint"] for b in d.get("batches",[]) if b.get("rows")==10}
+          assert expected and saved==expected, "missing durable checkpoints: "+str(sorted(expected-saved))
+          assert d.get("independent_fixed_minute_evaluated_15m",0)>=10, "fewer than ten distinct regular-session 15-minute evaluations"
+          ' <<<"$report"

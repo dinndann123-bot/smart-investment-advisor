@@ -531,6 +531,51 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         else:status='ready'
         return {'status':status,'week_start':start_day.isoformat(),'week_end':end_day.isoformat(),'calendar_source':calendar_source,'expected_sessions':expected,'covered_sessions':covered,'fully_evaluated_sessions':fully_evaluated,'coverage_pct':round(100*covered/expected,1) if expected else None,'signals':sum(x['regular_signals'] for x in per_day),'evaluated_15m':samples,'positive_15m':positives,'observed_positive_rate_pct':round(100*positives/samples,1) if samples else None,'success_rate_pct':round(100*positives/samples,1) if ready else None,'minimum_validation_samples':MIN_VALIDATION_SAMPLES,'per_session':per_day,'reason':None if ready else 'אין כיסוי מלא לכל ימי המסחר או שאין מספיק דגימות בלתי תלויות'}
 
+    @app.get('/api/learning/session-audit')
+    async def session_audit(trade_date:date):
+        """Read-only calendar-verified audit of durable checkpoint batches."""
+        now=utcnow().astimezone(NY)
+        out={'trade_date':trade_date.isoformat(),'measurement_version':MEASUREMENT_VERSION}
+        age_days=(now.date()-trade_date).days
+        if age_days<0:return {**out,'status':'session_not_closed'}
+        if age_days>=60:return {**out,'status':'outside_audit_retention'}
+        calendar=await fetch_market_calendar(trade_date,trade_date)
+        if calendar is None:return {**out,'status':'calendar_unavailable'}
+        close=calendar.get(out['trade_date'])
+        if close is None:return {**out,'status':'no_market_session','calendar_source':'alpaca_calendar'}
+        close_at=datetime.combine(trade_date,close,NY)
+        if now<close_at:return {**out,'status':'session_not_closed','market_close':close_at.isoformat()}
+        labels=[label for (h,m),label in CHECKPOINTS.items() if time(h,m)<close]
+        groups={}
+        for row in checkpoint_rows():
+            if row.get('trade_date')!=out['trade_date'] or row.get('strategy_version')!=strategy_version:continue
+            label,scan=row.get('checkpoint'),row.get('scan_id')
+            if label in labels and scan:groups.setdefault((label,scan),[]).append(row)
+        full={}
+        for (label,scan),rows in groups.items():
+            if len(rows)!=10 or {r.get('rank') for r in rows}!=set(range(1,11)):continue
+            tickers={r.get('ticker') for r in rows}
+            if len(tickers)!=10 or not all(tickers):continue
+            full.setdefault(label,[]).append((scan,rows))
+        batches=[]
+        all_complete_rows=[]
+        for label in labels:
+            if label not in full:continue
+            _,rows=min(full[label],key=lambda pair:(min(_number(r.get('epoch')) or 0 for r in pair[1]),pair[0]))
+            fixed=[r for r in rows if r.get('measurement_version')==MEASUREMENT_VERSION and r.get('market_session')=='regular']
+            all_complete_rows.extend(rows)
+            batches.append({'checkpoint':label,'rows':len(rows),'complete_scan_count':len(full[label]),
+                            'fixed_minute_rows':len(fixed),
+                            'evaluated_15m':sum(_number(r.get('ret15m_pct')) is not None for r in fixed),
+                            'missing_exact_bar_15m':sum(r.get('missed15m_reason')=='no_exact_trade_bar' for r in fixed)})
+        independent=sum(r.get('measurement_version')==MEASUREMENT_VERSION
+                        for r,_,_ in _independent_top10_15m(all_complete_rows))
+        return {**out,'status':'closed','calendar_source':'alpaca_calendar','market_close':close_at.isoformat(),
+                'storage':learning_store.status(),'expected_checkpoints':labels,
+                'missing_checkpoints':[label for label in labels if label not in full],'batches':batches,
+                'fixed_minute_evaluated_15m':sum(b['evaluated_15m'] for b in batches),
+                'independent_fixed_minute_evaluated_15m':independent}
+
     @app.post('/api/learning/capture-due')
     async def capture_due_checkpoint():
         ny=utcnow().astimezone(NY)
