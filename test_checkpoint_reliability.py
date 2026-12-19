@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -103,6 +104,37 @@ class CheckpointReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.scanner.side_effect=stale
         self.assertFalse((await self.request('POST','capture-due'))['captured'])
         self.assertEqual(len(self.store.rows),1)
+
+    async def test_premarket_diagnostics_distinguish_stale_bar_from_commit(self):
+        self.now=datetime(2026,12,7,14,25,0,tzinfo=timezone.utc)
+
+        async def premarket(**kwargs):
+            old=self.now.minute==25
+            self.now+=timedelta(seconds=24)
+            stamp=self.now.replace(minute=5 if old else 10,second=0)
+            return {'session':'premarket','data_source':'Alpaca','scan_id':'late' if old else 'fresh',
+                    'results':[{'ticker':f'T{i}','price':10,'data_feed':'delayed_sip',
+                                'market_timestamp_source':'five_minute_bar_start',
+                                'market_timestamp':stamp.isoformat()} for i in range(10)]}
+        self.scanner.side_effect=premarket
+        with patch('scheduled_learning.print') as log:
+            self.assertFalse((await self.request('POST','capture-due'))['captured'])
+            self.assertEqual(len(self.store.rows),1)
+            self.now=self.now.replace(minute=26,second=0)
+            self.assertTrue((await self.request('POST','capture-due'))['captured'])
+
+        stale,committed=[json.loads(call.args[0].split(' ',1)[1]) for call in log.call_args_list
+                         if call.args[0].startswith('CHECKPOINT_CAPTURE_DIAG ')]
+        self.assertEqual((stale['scan_id'],stale['reason'],stale['rejected_rank'],stale['committed']),
+                         ('late','stale_market_timestamp',1,0))
+        self.assertEqual(len(stale['rows']),10)
+        self.assertEqual(stale['rows'][0]['age_seconds'],1224)
+        self.assertEqual(stale['rows'][0]['market_timestamp_source'],'five_minute_bar_start')
+        self.assertEqual((committed['scan_id'],committed['reason'],committed['committed']),
+                         ('fresh','committed',10))
+        self.assertEqual(committed['rows'][0]['age_seconds'],984)
+        self.assertEqual(len(self.store.rows),11)
+        self.assertEqual(self.store.rows[self.store.key(self.legacy)],self.legacy)
 
     async def test_rejects_capture_that_finishes_outside_grace(self):
         async def late(**kwargs):

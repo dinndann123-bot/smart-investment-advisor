@@ -255,22 +255,47 @@ def _apply_bar_jobs(jobs, prices, feed, now):
     return list(changed.values())
 
 
-def _valid_capture(payload, label, now):
+def _market_stamp(row):
+    try:stamp=datetime.fromisoformat(row['market_timestamp'].replace('Z','+00:00'))
+    except (KeyError,TypeError,ValueError,AttributeError):return None
+    return stamp if stamp.tzinfo is not None else None
+
+
+def _capture_rejection(payload, label, now):
     rows=payload.get('results') or []
     expected='premarket' if label in ('08:00_pre_market','09:25_pre_open') else 'regular'
-    if len(rows)<10 or payload.get('session')!=expected or payload.get('data_source')!='Alpaca':return False
-    if len({r.get('ticker') for r in rows[:10]})!=10:return False
-    for r in rows[:10]:
+    if len(rows)<10:return 'fewer_than_ten_rows',None
+    if payload.get('session')!=expected:return 'wrong_scan_session',None
+    if payload.get('data_source')!='Alpaca':return 'wrong_data_source',None
+    if len({r.get('ticker') for r in rows[:10]})!=10:return 'duplicate_tickers',None
+    for rank,r in enumerate(rows[:10],1):
         feed=r.get('data_feed')
-        if not r.get('ticker') or (_number(r.get('price')) or 0)<=0:return False
-        if feed not in (('delayed_sip',) if expected=='premarket' else ('iex','sip')):return False
-        try:stamp=datetime.fromisoformat(r['market_timestamp'].replace('Z','+00:00'))
-        except (KeyError,TypeError,ValueError,AttributeError):return False
-        if stamp.tzinfo is None:return False
+        if not r.get('ticker') or (_number(r.get('price')) or 0)<=0:return 'invalid_price_or_ticker',rank
+        if feed not in (('delayed_sip',) if expected=='premarket' else ('iex','sip')):return 'wrong_feed',rank
+        stamp=_market_stamp(r)
+        if stamp is None:return 'invalid_timestamp',rank
         age=(now-stamp).total_seconds()
-        if stamp.astimezone(NY).date()!=now.astimezone(NY).date() or not -2<=age<=(1200 if feed=='delayed_sip' else 180):return False
-        if expected=='regular' and stamp.astimezone(NY).time()<time(9,30):return False
-    return True
+        if stamp.astimezone(NY).date()!=now.astimezone(NY).date():return 'wrong_market_date',rank
+        if not -2<=age<=(1200 if feed=='delayed_sip' else 180):return 'stale_market_timestamp' if age>0 else 'future_market_timestamp',rank
+        if expected=='regular' and stamp.astimezone(NY).time()<time(9,30):return 'before_regular_open',rank
+    return None,None
+
+
+def _log_capture(label, payload, started, now, reason, rejected_rank=None, committed=0, error_type=None):
+    payload=payload if isinstance(payload,dict) else {}
+    rows=[]
+    selected=payload.get('results')
+    for rank,row in enumerate(selected[:10] if isinstance(selected,(list,tuple)) else (),1):
+        if not isinstance(row,dict):continue
+        stamp=_market_stamp(row)
+        rows.append({'rank':rank,'ticker':row.get('ticker'),'data_feed':row.get('data_feed'),
+                     'market_timestamp_source':row.get('market_timestamp_source'),
+                     'market_timestamp':stamp.isoformat() if stamp else None,
+                     'age_seconds':round((now-stamp).total_seconds(),3) if stamp else None})
+    print('CHECKPOINT_CAPTURE_DIAG '+json.dumps({
+          'checkpoint':label,'scan_id':payload.get('scan_id'),'started_at':started.isoformat(),
+          'scan_completed_at':now.isoformat(),'reason':reason,'rejected_rank':rejected_rank,
+          'committed':committed,'error_type':error_type,'rows':rows},separators=(',',':')),flush=True)
 
 
 def install_scheduled_learning(app, scanner_engine, learning_store, strategy_version, price_fetcher=None, bar_fetcher=_historical_minute_closes, clock=None):
@@ -318,10 +343,18 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
             state['last_error']='market_calendar_unavailable'
             return
         if not session_close or ny.time()>=session_close:return
+        started=utcnow()
         response=await scanner_engine(top=10,candidates=120)
         payload=json.loads(response.body.decode('utf-8')) if hasattr(response,'body') else response
         now=utcnow();ny=now.astimezone(NY)
-        if ny.date()!=day or ny.time()>=session_close or _checkpoint_due(ny,set())!=label or not isinstance(payload,dict) or not _valid_capture(payload,label,now):
+        if ny.date()!=day or ny.time()>=session_close or _checkpoint_due(ny,set())!=label:
+            reason,rejected_rank='capture_window_closed',None
+        elif not isinstance(payload,dict):
+            reason,rejected_rank='invalid_scan_payload',None
+        else:
+            reason,rejected_rank=_capture_rejection(payload,label,now)
+        if reason:
+            _log_capture(label,payload,started,now,reason,rejected_rank)
             state['last_error']=f'incomplete_or_stale_checkpoint:{label}'
             return
         key=f'{day.isoformat()}:{label}'
@@ -336,7 +369,12 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
             else:
                 rec['minute_evaluation_excluded']='delayed_premarket_signal_price'
             records.append(rec)
-        learning_store.upsert_many(records)
+        try:
+            learning_store.upsert_many(records)
+        except Exception as exc:
+            _log_capture(label,payload,started,now,'store_write_failed',error_type=type(exc).__name__)
+            raise
+        _log_capture(label,payload,started,now,'committed',committed=len(records))
         state['last_capture'][label]=ny.date().isoformat();state['last_error']=None
 
     evaluation_lock=asyncio.Lock()

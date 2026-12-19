@@ -62,7 +62,7 @@ def install_local_scanner(app):
   if p<.5 or prev<=0:return None
   ch=(p/prev-1)*100;gap=(o/prev-1)*100 if o else ch;rp=(p-lo)/(hi-lo) if hi>lo else .5;vr=vol/pv if pv else 0
   bid=f(lq.get('bp'));ask=f(lq.get('ap'));mid=(bid+ask)/2 if bid>0 and ask>=bid else 0;spread_bps=(ask-bid)/mid*10000 if mid else None
-  return {**m,'price':round(p,4),'prev_close':prev,'change_pct':round(ch,2),'snapshot_gap_pct':round(gap,2),'day_volume':vol,'dollar_volume':round(p*vol,2),'prev_day_volume':pv,'snapshot_volume_ratio':round(vr,3) if vr else None,'snapshot_range_position':round(rp,3),'day_open':o,'day_high':hi,'day_low':lo,'minute_volume':f(mb.get('v')),'bid':bid or None,'ask':ask or None,'spread_bps':round(spread_bps,1) if spread_bps is not None else None,'market_timestamp':mts,'data_source':'Alpaca','data_feed':feed,'bars_feed':bars_feed(feed),'data_delay_minutes':15 if feed=='delayed_sip' else 0}
+  return {**m,'price':round(p,4),'prev_close':prev,'change_pct':round(ch,2),'snapshot_gap_pct':round(gap,2),'day_volume':vol,'dollar_volume':round(p*vol,2),'prev_day_volume':pv,'snapshot_volume_ratio':round(vr,3) if vr else None,'snapshot_range_position':round(rp,3),'day_open':o,'day_high':hi,'day_low':lo,'minute_volume':f(mb.get('v')),'bid':bid or None,'ask':ask or None,'spread_bps':round(spread_bps,1) if spread_bps is not None else None,'market_timestamp':mts,'market_timestamp_source':'snapshot','data_source':'Alpaca','data_feed':feed,'bars_feed':bars_feed(feed),'data_delay_minutes':15 if feed=='delayed_sip' else 0}
  def qrank(r):
   ch=f(r.get('change_pct'));gap=f(r.get('snapshot_gap_pct'));vr=f(r.get('snapshot_volume_ratio'));rp=f(r.get('snapshot_range_position'),.5);dv=f(r.get('price'))*max(f(r.get('day_volume')),1)
   # Discovery must not become a "top gainers" list. Reward early movement,
@@ -144,7 +144,8 @@ def install_local_scanner(app):
    if p>0:r['price']=round(p,4)
    if prev>0 and p>0:
     r['change_pct']=round((p/prev-1)*100,2);r['snapshot_gap_pct']=r['change_pct']
-   r['market_timestamp']=last_bar.get('t') or r.get('market_timestamp')
+   if last_bar.get('t'):
+    r['market_timestamp']=last_bar['t'];r['market_timestamp_source']='five_minute_bar_start'
    r['day_volume']=round(live);r['dollar_volume']=round(p*live,2)
   else:p=f(r.get('price'))
   lo=min(lows) if lows else f(r.get('day_low'),p);hi=max(highs) if highs else f(r.get('day_high'),p);used=(p-lo)/(hi-lo)*100 if hi>lo else 50;rp=max(0,min(1,(p-lo)/(hi-lo))) if hi>lo else .5;latest5=f(window[-1][1].get('v')) if window else f(r.get('minute_volume'));elapsed=max((effective_cur-session_start)/5,1);avg_min=baseline/elapsed if baseline else 0;burst=latest5/avg_min if avg_min else 0
