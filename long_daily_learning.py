@@ -29,7 +29,9 @@ def _finite(value):
 
 
 def _record_id(record):
-    return record.get("record_type") == "long_daily_prediction"
+    try:weekday=datetime.fromisoformat(record["trade_date"]).weekday()<5
+    except (KeyError,ValueError,TypeError):weekday=False
+    return weekday and record.get("record_type") == "long_daily_prediction"
 
 
 def _forecast(bars):

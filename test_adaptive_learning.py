@@ -36,6 +36,14 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual(d['periods']['week']['success_pct'],0)
         self.assertEqual(d['periods']['15m']['success_pct'],0)
 
+    def test_weekend_forecast_not_in_dashboard(self):
+        d=build_dashboard([],[
+            {"trade_date":"2026-12-26","ticker":"A","forecast_closed":False},
+            {"trade_date":"2026-12-22","ticker":"B","forecast_closed":False},
+        ],{"connected":True})
+        self.assertEqual(d["long_daily"]["metrics"]["signals"],1)
+        self.assertEqual(d["long_daily"]["invalid_session_rows_excluded"],1)
+
     def test_long_direction_separate(self):
         d=build_dashboard([],[
             {'trade_date':'2026-12-07','ticker':'A','forecast_return_pct':-1,'actual_return_pct':-2,'forecast_closed':True},

@@ -220,3 +220,30 @@ http://127.0.0.1:8000
 בפריסה לענן אין להעלות `.env`. יש להזין את `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` ו-`ALPHA_VANTAGE_API_KEY` בממשק Environment Variables של ספק האחסון.
 
 הערה: מסך השמירה המקומי של Alpaca כותב ל-`.env`, ולכן בפריסה עננית מומלץ להגדיר מפתחות דרך Environment Variables ולא להסתמך על כתיבה מקומית שנעלמת בפריסה מחדש.
+
+### Forward-learning performance (December 2026)
+
+The **day trading** and **long investment** tabs now include the measured
+learning curve. `GET /api/learning/performance` reads the persisted history:
+- First observation per ticker and actual New York trading date. No repeated
+  intraday scans are counted as extra independent headline measurements.
+- 15-minute success requires the exact completed minute bar, matching its
+  original feed and horizon. Legacy values remain in storage but are excluded.
+- Day/week/month outcomes use the completed historical close on or before the
+  calendar horizon (week = 7 days, month = 30 days). Old late-snapshot values
+  are kept as legacy fields. Missing values are not counted as wins or losses.
+- The investment-list daily forecast direction is separate from investment
+  returns. Historical weekend predictions are preserved but excluded.
+- Adaptive entry-filter candidates are chosen on older dates, then validated
+  on later dates, with coverage/sample gates and a quoted-spread return proxy.
+  The filter is only activated if the holdout meets 70% and improves on its
+  baseline by at least five percentage points and positive mean return.
+  This is an estimate, not an execution backtest or guaranteed return.
+- Large or unknown spreads and insufficient dollar liquidity are watch-only.
+  Market regime and checkpoint are recorded for analysis. A hypothesis about
+  the later session introduced after the December review requires prospective
+  test dates from 2026-12-28 onward.
+- Pinned historical application code is vendored locally, removing external
+  startup source downloads without deleting the existing app/portfolio data.
+
+Tests: `python -m unittest discover -v`.

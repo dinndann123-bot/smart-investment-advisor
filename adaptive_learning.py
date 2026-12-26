@@ -55,6 +55,13 @@ def _matches(r, rule):
         gap = number(r.get("gap_pct", r.get("snapshot_gap_pct")))
         if gap is None or abs(gap) > rule["max_gap"]:
             return False
+    if rule.get("later_session"):
+        # Scheduled records have a checkpoint; live rows carry the true scan time.
+        try:
+            from scheduled_learning import NY
+            stamp=datetime.fromtimestamp(float(r["epoch"]),timezone.utc) if r.get("epoch") is not None else datetime.fromisoformat(r["generated_at"])
+            if (stamp.astimezone(NY).hour,stamp.astimezone(NY).minute)<(10,15):return False
+        except (KeyError,TypeError,ValueError,OverflowError):return False
     return True
 
 
@@ -63,6 +70,8 @@ RULES = [
     {"id": "liquid40", "spread": 40, "dollars": 1_000_000, "catalyst": False, "max_gap": None},
     {"id": "liquid75_gap4", "spread": 75, "dollars": 1_000_000, "catalyst": False, "max_gap": 4},
     {"id": "liquid75_news", "spread": 75, "dollars": 1_000_000, "catalyst": True, "max_gap": None},
+    {"id": "liquid75_later_session", "spread": 75, "dollars": 1_000_000, "catalyst": False,
+     "max_gap": None, "later_session": True, "prospective_test_from": "2026-12-28"},
 ]
 
 
@@ -108,6 +117,11 @@ def fit_policy(rows, now=None):
     if not choices:
         return out
     _, _, rule, train_metrics = max(choices, key=lambda x: (x[0], x[1]))
+    # A hypothesis proposed after reviewing the historic sample cannot use
+    # that same sample as an untouched holdout.
+    if rule.get("prospective_test_from") and boundary<rule["prospective_test_from"]:
+        out.update(train=train_metrics,candidate=rule["id"],status="collecting")
+        return out
     measured = metrics([r for r in test if _matches(r, rule)], _net_proxy)
     out.update(train=train_metrics, test=measured, candidate=rule["id"], status="holdout_failed")
     if (_eligible_stats(measured, MIN_TEST) and measured["samples"] >= .30 * baseline_test["samples"]
@@ -150,7 +164,13 @@ def build_dashboard(rows, long_rows, storage, now=None):
         series.append({"date": day, "daily": metrics(grouped[day]),
                        "rolling": metrics(rolling), "cumulative": metrics(cumulative)})
     long_first = {}
+    excluded_long=0
     for r in long_rows:
+        try:valid_weekday=datetime.fromisoformat(r["trade_date"]).weekday()<5
+        except (KeyError,ValueError,TypeError):valid_weekday=False
+        if not valid_weekday:
+            excluded_long+=1
+            continue
         if r.get("trade_date") and r.get("ticker"):
             long_first.setdefault((r["trade_date"], r["ticker"]), r)
     long_grouped = defaultdict(list)
@@ -171,7 +191,7 @@ def build_dashboard(rows, long_rows, storage, now=None):
     return {"available": bool(storage.get("connected")), "storage": storage,
             "target_pct": TARGET, "periods": {p: metrics(first, lambda r: _period(r, p)) for p in periods},
             "legacy_15m": metrics(first, lambda r: number(r.get("ret15m_pct"))),
-            "curve": series, "long_daily": {"metrics": metrics(cumulative_long, direction), "curve": long_curve},
+            "curve": series, "long_daily": {"metrics": metrics(cumulative_long, direction), "curve": long_curve, "invalid_session_rows_excluded":excluded_long},
             "segments": {
                 "predictive": metrics([r for r in first if _predictive(r)]),
                 "watch": metrics([r for r in first if not _predictive(r)]),

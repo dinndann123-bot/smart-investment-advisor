@@ -81,6 +81,10 @@ def build_strategy_health(rows, storage, strategy_version, now=None):
         status, status_he = "watch", "מדגם ראשוני"
         reasons.append(f"נמדדו {recent_metrics['signals']} אותות בלתי תלויים ב־30 הימים האחרונים; המדגם עדיין קטן.")
         recommendations.append("המשך לצבור נתונים. משקולות השיטה לא שונו.")
+    elif recent_metrics["positive_rate"] < 70 or recent_metrics["expectancy_pct"] <= 0:
+        status, status_he = "watch", "השיטה מתחת ליעד"
+        reasons.append(f"שיעור התשואה החיובית הוא {recent_metrics['positive_rate']}% במדגם האחרון, לעומת יעד 70%.")
+        recommendations.append("בדוק איכות נתונים, חלון המסחר ועלויות; הפעל שינויים רק אחרי אימות כרונולוגי נפרד.")
     else:
         status, status_he = "healthy", "נתוני אימות זמינים"
         reasons.append(f"המדדים מבוססים על {recent_metrics['signals']} אותות בלתי תלויים עם אופק מדידה קבוע של 15 דקות.")

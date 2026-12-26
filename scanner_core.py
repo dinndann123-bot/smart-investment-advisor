@@ -16,6 +16,7 @@ def install_local_scanner(app):
   try:return datetime.fromisoformat(str(v).replace('Z','+00:00')).astimezone(NY)
   except:return None
  def session(now):
+  if now.weekday()>=5:return 'closed'
   m=now.hour*60+now.minute
   if 240<=m<570:return 'premarket'
   if 570<=m<960:return 'regular'
@@ -177,6 +178,7 @@ def install_local_scanner(app):
   return score,st
  async def scanner(top:int=10,candidates:int=40):
   ts=datetime.now(timezone.utc);now=ts.astimezone(NY);sess=session(now);feed=scan_feed(now);bf=bars_feed(feed);sid=f"{ts.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}";wanted=10;print(f'LOCAL_SCANNER_START scan_id={sid} session={sess} snapshot_feed={feed} bars_feed={bf}',flush=True)
+  if sess=='closed':return JSONResponse({'results':[],'session':'closed','data_source':'Alpaca','strategy_version':STRATEGY_VERSION,'generated_at':ts.isoformat(),'scan_id':sid,'complete_top10':False,'diagnostic_sample':[]},headers={'Cache-Control':'no-store'})
   aa=await assets();ss=await snaps(sorted({x['ticker'] for x in aa}|{'SPY','QQQ'}),feed);pool=[];stale=0
   indexes={}
   for symbol in ('SPY','QQQ'):

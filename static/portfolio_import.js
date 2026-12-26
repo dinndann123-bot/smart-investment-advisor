@@ -129,7 +129,7 @@
   function bind(){
     ensureTable();
     const input=document.getElementById('imgInput');
-    if(input){input.onchange=async e=>{const f=e.target.files?.[0];if(!f)return;try{await scanFile(f)}catch(err){const st=document.getElementById('ocrStatus');if(st)st.textContent='הסריקה נכשלה. אפשר לנסות צילום חד יותר או להזין ידנית.';console.error(err)}};
+    if(input){input.onchange=async e=>{const f=e.target.files?.[0];if(!f)return;try{await scanFile(f)}catch(err){const st=document.getElementById('ocrStatus');if(st)st.textContent='הסריקה נכשלה. אפשר לנסות צילום חד יותר או להזין ידנית.';console.error(err)}};}
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bind);else bind();
 })();
