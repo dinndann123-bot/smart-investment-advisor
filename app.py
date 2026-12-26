@@ -202,7 +202,8 @@ async def strategy_health():
     except Exception as exc:
         rows=[]
         storage={'connected':False,'durable':False,'error':type(exc).__name__}
-    return build_strategy_health(rows,storage,ASYNC_STRATEGY_VERSION)
+    from scheduled_learning import MEASUREMENT_VERSION, verified_15m_return
+    return build_strategy_health([{**r,'ret15m_pct':verified_15m_return(r)} for r in rows if r.get('measurement_version')==MEASUREMENT_VERSION],storage,ASYNC_STRATEGY_VERSION)
 
 # Emit a compact, read-only snapshot of persisted validation records into Render logs.
 # This lets operators verify database history without opening PostgreSQL to external IPs.
@@ -348,36 +349,31 @@ except Exception as _audit_error:
     print(f"LEARNING_AUDIT_IMPORT_ERROR {type(_audit_error).__name__}", flush=True)
 
 @app.get('/api/learning/curve')
-async def learning_curve():
-    import learning_store as _curve_store
-    from scheduled_learning import _first_regular_top10 as _curve_first_regular_top10, _number as _curve_number
-    since=(datetime.now(timezone.utc)-timedelta(days=60)).timestamp()
-    rows=_curve_store.load_by_type('scheduled_checkpoint',limit=6000,since_epoch=since)
-    rows=[row for row in rows if row.get('strategy_version')==ASYNC_STRATEGY_VERSION]
-    first=_curve_first_regular_top10(rows)
+def learning_curve():
+    from adaptive_learning import _period, metrics
+    from scheduled_learning import _first_regular_top10
+    rows=learning_store.load_by_type('scheduled_checkpoint')
+    first=_first_regular_top10(rows)
     by_date={}
     for row in first:
-        trade_date=row.get('trade_date')
-        if trade_date:
-            by_date.setdefault(trade_date,[]).append(row)
-    points=[]
-    for trade_date in sorted(by_date):
-        point={'date':trade_date}
-        for horizon,field in (('day','ret_day_pct'),('week','ret_week_pct'),('month','ret_month_pct')):
-            values=[_curve_number(row.get(field)) for row in by_date[trade_date]]
-            values=[value for value in values if value is not None]
-            point[horizon]={
-                'success_pct':round(100*sum(value>0 for value in values)/len(values),1) if values else None,
-                'samples':len(values),
-            }
-        points.append(point)
-    return {
-        'points':points,
-        'evaluated_signals':len(first),
-        'method':'first regular-session top-10 signal per ticker per trading day',
-        'success_definition':'positive return at the end of each horizon',
-    }
+        by_date.setdefault(row['trade_date'],[]).append(row)
+    points=[{'date':day,**{h:metrics(group,lambda r:_period(r,h)) for h in ('day','week','month')}}
+            for day,group in sorted(by_date.items())]
+    return {'points':points,'evaluated_signals':len(first),'method':'first regular-session top-10 signal per ticker per trading day',
+            'success_definition':'positive return at verified fixed calendar close'}
 
+@app.get('/api/learning/performance')
+def learning_performance():
+    from adaptive_learning import build_dashboard
+    try:
+        storage=learning_store.status()
+        if not storage.get('connected'):raise RuntimeError('storage unavailable')
+        return build_dashboard(learning_store.load_by_type('scheduled_checkpoint'),
+                               learning_store.load_long_daily(),storage)
+    except Exception as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'available':False,'error_type':type(exc).__name__},status_code=503,
+                            headers={'Cache-Control':'no-store'})
 
 # Independent read-only company filings and news source lookup.
 from news_verification_api import install as _install_news_verification

@@ -42,9 +42,12 @@ def _forecast(bars):
 
 
 def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
-    async def _bars(client, ticker, headers, feed):
+    async def _bars(client, ticker, headers, feed, target_day=None):
         url = f"https://data.alpaca.markets/v2/stocks/{ticker}/bars"
         now = datetime.now(timezone.utc)
+        if target_day:
+            end=datetime.fromisoformat(target_day).replace(tzinfo=ET)+timedelta(days=1)
+            now=min(now,end.astimezone(timezone.utc))
         response = await client.get(
             url,
             headers=headers,
@@ -66,6 +69,16 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
     def _save_first_snapshot(record):
         saver = getattr(store, "insert_long_daily_once", None)
         (saver or getattr(store, "upsert_long_daily", store.upsert))(record)
+
+    async def _session_close(day):
+        headers = {"APCA-API-KEY-ID": getattr(market_module,"ALPACA_KEY",""),
+                   "APCA-API-SECRET-KEY": getattr(market_module,"ALPACA_SECRET","")}
+        async with httpx.AsyncClient(timeout=8) as client:
+            response=await client.get("https://paper-api.alpaca.markets/v2/calendar",
+                                      headers=headers,params={"start":day,"end":day})
+            response.raise_for_status()
+        session=next((r for r in response.json() if r.get("date")==day),None)
+        return datetime.fromisoformat(day+"T"+session["close"]).replace(tzinfo=ET) if session else None
 
     @app.post("/api/learning/long-daily/capture")
     async def capture_long_daily(request: Request):
@@ -103,11 +116,17 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
         as_of_by_ticker = {item["ticker"]: item["as_of_trade_date"] for item in picks}
         now_utc = datetime.now(timezone.utc)
         now_et = now_utc.astimezone(ET)
-        if not (4 <= now_et.hour < 16):
+        if now_et.weekday()>=5 or not (4 <= now_et.hour < 16):
             raise HTTPException(425, "צילום התחזית היומי פתוח רק במהלך הפרה־מרקט/יום המסחר (04:00–15:59 ניו יורק)")
         if now_et.hour == 4 and now_et.minute < 16:
             raise HTTPException(425, "ממתינים 15 דקות לעדכון SIP לפני צילום הבוקר")
         trade_date = now_utc.astimezone(ET).date().isoformat()
+        try:
+            close_at=await _session_close(trade_date)
+        except Exception:
+            raise HTTPException(503,"לוח המסחר אינו זמין")
+        if close_at is None or now_et>=close_at:
+            raise HTTPException(425,"אין חלון מסחר פעיל לצילום תחזית")
         existing = {r.get("ticker"): r for r in _all_records() if r.get("trade_date") == trade_date}
         if len(existing) == LONG_PICK_COUNT:
             saved_order = sorted(existing.values(), key=lambda r: int(_finite(r.get("rank")) or 999))
@@ -126,6 +145,13 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
                     "records": [existing[t] for t in ordered_tickers if t in existing],
                     "message": "התחזית היומית כבר ננעלה; לא מחליפים תחזית קיימת."}
 
+        # Do not let arbitrary browser input define the future evaluation cohort.
+        from long_strategy import _CACHE
+        canonical=(_CACHE.get("value") or {}).get("current_candidates") or []
+        expected=[(str(x.get("symbol")), round(float(x["score"])), str(x.get("date"))) for x in canonical[:10]]
+        received=[(p["ticker"], round(p["score"]),p["as_of_trade_date"]) for p in picks]
+        if len(expected)!=10 or received!=expected:
+            raise HTTPException(409,"הבחירות אינן תואמות לדירוג השרת העדכני")
         headers = {"APCA-API-KEY-ID": market_module.ALPACA_KEY,
                    "APCA-API-SECRET-KEY": market_module.ALPACA_SECRET}
         feed = getattr(market_module, "ALPACA_FEED", "iex")
@@ -195,9 +221,12 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
                    "APCA-API-SECRET-KEY": market_module.ALPACA_SECRET}
         feed = records[0].get("data_feed", "iex")
         async with httpx.AsyncClient(timeout=25) as client:
-            batches = await asyncio.gather(*[_bars(client, r["ticker"], headers, feed) for r in records])
+            batches = await asyncio.gather(*[_bars(client, r["ticker"], headers, feed, target_day=trade_date) for r in records])
         updated = []
         for record, raw in zip(records, batches):
+            if record.get("forecast_closed"):
+                updated.append(record)
+                continue
             candle = next((b for b in raw if str(b.get("t", ""))[:10] == trade_date), None)
             close = _finite((candle or {}).get("c"))
             previous = _finite(record.get("prior_close"))
@@ -252,10 +281,47 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
                 print(f"LONG_DAILY_AUTO_EVALUATE_ERROR {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(300)
 
+    async def _auto_capture_long_daily():
+        last_attempt=None
+        while True:
+            try:
+                now=datetime.now(ET);day=now.date().isoformat()
+                # Canonical capture starts during the normal premarket wake
+                # window; avoid repeated heavy historical loads on failed requests.
+                if (now.weekday()<5 and (8,0)<=(now.hour,now.minute)<(15,45)
+                    and (last_attempt is None or now-last_attempt>=timedelta(minutes=30))
+                    and not any(r.get("trade_date")==day for r in _all_records())
+                    and getattr(market_module,"ALPACA_KEY",None) and getattr(market_module,"ALPACA_SECRET",None)):
+                    last_attempt=now
+                    close=await _session_close(day)
+                    if close and now<close:
+                        from long_strategy import CORE_UNIVERSE
+                        endpoint=next((r.endpoint for r in app.routes if getattr(r,"path",None)=="/api/strategy/long/validate"),None)
+                        if endpoint:
+                            result=await endpoint(years=6,symbols=len(CORE_UNIVERSE),refresh=False)
+                            picks=[{"ticker":x["symbol"],"score":round(x["score"]),"as_of_trade_date":x["date"]}
+                                   for x in result.get("current_candidates",[])[:LONG_PICK_COUNT]]
+                            if len(picks)==LONG_PICK_COUNT:
+                                class ServerRequest:
+                                    async def json(self):return {"picks":picks}
+                                outcome=await capture_long_daily(ServerRequest())
+                                print("LONG_DAILY_AUTO_CAPTURE "+json.dumps({"trade_date":day,"created":outcome.get("created")}),flush=True)
+            except asyncio.CancelledError:raise
+            except Exception as exc:print("LONG_DAILY_AUTO_CAPTURE_ERROR "+type(exc).__name__,flush=True)
+            await asyncio.sleep(300)
+
+    tasks=[]
     async def _start_long_daily_evaluator():
-        asyncio.create_task(_auto_evaluate_long_daily())
+        tasks.extend(asyncio.create_task(job()) for job in (_auto_evaluate_long_daily,_auto_capture_long_daily))
+
+    async def _stop_long_daily_evaluator():
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+        tasks.clear()
+
 
     app.router.add_event_handler("startup", _start_long_daily_evaluator)
+    app.router.add_event_handler("shutdown", _stop_long_daily_evaluator)
 
     @app.get("/api/learning/long-daily")
     async def long_daily_summary():

@@ -29,7 +29,7 @@ MIN_VALIDATION_SAMPLES=50
 # from whenever the service happened to wake up.
 MEASUREMENT_VERSION='fixed-minute-bar-v1'
 MEASUREMENT_SETTLE_MINUTES={'iex':2,'sip':17}
-MEASUREMENT_RETRY_DAYS=2
+MEASUREMENT_RETRY_DAYS=60
 MARKET_SAMPLE_SECONDS=300
 DAY_CLOSE_GRACE_MINUTES=10
 
@@ -122,9 +122,10 @@ def _first_regular_top10(rows):
     for row in sorted(rows,key=lambda x:_number(x.get('epoch')) or 0):
         key=(row.get('trade_date'),row.get('ticker'))
         rank=_number(row.get('rank'))
-        try:captured=datetime.fromtimestamp(float(row.get('epoch')),timezone.utc).astimezone(NY).time()
+        try:captured=datetime.fromtimestamp(float(row.get('epoch')),timezone.utc).astimezone(NY)
         except (TypeError,ValueError,OverflowError):continue
-        if not (time(9,30)<=captured<time(16,0)):continue
+        if captured.weekday()>=5 or captured.date().isoformat()!=row.get('trade_date') or not (time(9,30)<=captured.time()<time(16,0)):continue
+        if row.get('market_session') not in (None,'regular'):continue
         if not row.get('ticker') or not row.get('trade_date') or rank is None or not 1<=rank<=10 or key in seen:continue
         seen.add(key);out.append(row)
     return out
@@ -157,7 +158,7 @@ def _session_close_utc(trade_date):
     return datetime.combine(day,time(16,0),NY).astimezone(timezone.utc)
 
 
-async def _official_closes(symbols, trade_date):
+async def _official_closes(symbols, trade_date, feed='iex'):
     """Fetch the completed regular-session daily close from Alpaca.
 
     This avoids evaluating a "day" with an overnight snapshot after a sleeping
@@ -175,18 +176,36 @@ async def _official_closes(symbols, trade_date):
     async with httpx.AsyncClient(timeout=25) as client:
         for offset in range(0,len(symbols),100):
             chunk=symbols[offset:offset+100]
-            params={'symbols':','.join(chunk),'timeframe':'1Day','start':start.isoformat(),'end':end.isoformat(),'feed':'iex','adjustment':'split','limit':1000,'sort':'asc'}
+            params={'symbols':','.join(chunk),'timeframe':'1Day','start':start.isoformat(),'end':end.isoformat(),'feed':feed,'adjustment':'raw','limit':1000,'sort':'asc'}
             try:response=await client.get('https://data.alpaca.markets/v2/stocks/bars',headers=headers,params=params)
             except Exception:continue
             if response.status_code>=400:continue
             for symbol,bars in ((response.json() or {}).get('bars') or {}).items():
-                if bars and _number(bars[-1].get('c')) is not None:out[symbol]=_number(bars[-1].get('c'))
+                for bar in bars:
+                    stamp=str(bar.get('t',''))
+                    try: bar_day=datetime.fromisoformat(stamp.replace('Z','+00:00')).astimezone(NY).date()
+                    except (ValueError,TypeError): continue
+                    if bar_day==day and (_number(bar.get('c')) or 0)>0:out[symbol]=_number(bar.get('c'))
     return out
 
 
 def _target_bar(epoch, horizon):
     due=datetime.fromtimestamp(epoch,timezone.utc)+timedelta(minutes=horizon)
     return due.replace(second=0,microsecond=0)-timedelta(minutes=1)
+
+
+def verified_15m_return(row):
+    """Do not trust legacy snapshot returns that lack exact-bar provenance."""
+    if row.get('measurement_version')!=MEASUREMENT_VERSION:return None
+    ret=_number(row.get('ret15m_pct'))
+    if ret is None or row.get('data_feed') not in MEASUREMENT_SETTLE_MINUTES:return None
+    if row.get('bar15m_feed')!=row.get('data_feed'):return None
+    try:
+        stamp=datetime.fromisoformat(row['bar15m_at'].replace('Z','+00:00'))
+        epoch=float(row['epoch'])
+        if stamp!=_target_bar(epoch,15):return None
+    except (KeyError,TypeError,ValueError,OverflowError):return None
+    return ret
 
 
 def _bar_jobs(rows, now):
@@ -198,10 +217,12 @@ def _bar_jobs(rows, now):
         if feed not in MEASUREMENT_SETTLE_MINUTES or epoch is None:continue
         if now.timestamp()-epoch>MEASUREMENT_RETRY_DAYS*86400:continue
         for horizon in HORIZONS:
-            if f'ret{horizon}m_pct' in rec or rec.get(f'missed{horizon}m'):continue
+            if (f'ret{horizon}m_pct' in rec and rec.get(f'bar{horizon}m_at') and rec.get(f'bar{horizon}m_feed')==feed) or rec.get(f'missed{horizon}m'):continue
             bar_at=_target_bar(epoch,horizon)
             if now<bar_at+timedelta(minutes=1+MEASUREMENT_SETTLE_MINUTES[feed]):continue
-            if bar_at+timedelta(minutes=1)>datetime.fromisoformat(rec['measurement_session_close']):continue
+            try:close_at=datetime.fromisoformat(rec['measurement_session_close'])
+            except (KeyError,TypeError,ValueError):continue
+            if close_at.tzinfo is None or bar_at+timedelta(minutes=1)>close_at:continue
             groups.setdefault((feed,rec['trade_date'],rec['checkpoint']),[]).append((rec,horizon,bar_at))
     return groups
 
@@ -245,6 +266,8 @@ def _apply_bar_jobs(jobs, prices, feed, now):
                 changed[id(rec)]=rec
             continue
         ret=round((price/signal-1)*100,3)
+        if f'ret{horizon}m_pct' in rec and not rec.get(f'bar{horizon}m_at'):
+            rec.setdefault(f'legacy_ret{horizon}m_pct',rec[f'ret{horizon}m_pct'])
         rec[f'p{horizon}m']=round(price,4)
         rec[f'ret{horizon}m_pct']=ret
         rec[f'bar{horizon}m_at']=bar_at.isoformat()
@@ -363,6 +386,8 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         for rank,row in enumerate(payload['results'][:10],1):
             criteria=_criteria(row)
             rec={'record_type':'scheduled_checkpoint','checkpoint':label,'research_lane':'intraday_ignition' if 'intraday_ignition' in label else 'opening','trade_date':ny.date().isoformat(),'signal_time':now.isoformat(),'epoch':now.timestamp(),'scan_id':f'{key}:{scan_id}','strategy_version':strategy_version,'engine_strategy_version':(payload or {}).get('engine_strategy_version') or (payload or {}).get('strategy_version'),'ticker':row.get('ticker'),'rank':rank,'signal_price':row.get('price'),'score':row.get('score'),'stage':row.get('breakout_stage'),'quality_tier':row.get('quality_tier'),'is_predictive_signal':bool(row.get('is_predictive_signal')),'shadow_profile':_shadow_profile(row),'change_pct':row.get('change_pct'),'gap_pct':row.get('snapshot_gap_pct',row.get('premarket_gap_pct')),'rvol':row.get('rvol'),'dollar_volume':row.get('dollar_volume'),'spread_bps':row.get('spread_bps'),'catalyst_present':row.get('catalyst_present'),'catalyst_age_minutes':row.get('catalyst_age_minutes'),'catalyst_headline':row.get('catalyst_headline'),'catalyst_source':row.get('catalyst_source'),'premarket_volume':row.get('premarket_volume'),'premarket_high':row.get('premarket_high'),'premarket_low':row.get('premarket_low'),'premarket_vwap':row.get('premarket_vwap'),'distance_from_pm_high_pct':row.get('distance_from_pm_high_pct'),'distance_from_pm_vwap_pct':row.get('distance_from_pm_vwap_pct'),'minute_volume_burst':row.get('minute_volume_burst'),'move_used_pct':row.get('intraday_move_used_pct'),'range_position':row.get('current_range_position'),'gate_metrics':row.get('gate_metrics'),'criteria':criteria,'market_timestamp':row.get('market_timestamp'),'data_feed':row.get('data_feed'),'market_session':payload['session'],'observed_peak_price':row.get('price'),'observed_trough_price':row.get('price'),'minutes_to_peak':0,'minutes_to_trough':0,'peak_observed_at':now.isoformat(),'trough_observed_at':now.isoformat(),'capture_lateness_seconds':round(max(0,(now-datetime.combine(ny.date(),time(*next(k for k,v in CHECKPOINTS.items() if v==label)),NY).astimezone(timezone.utc)).total_seconds()),1)}
+            for field in ('adaptive_policy_version','adaptive_policy_status','adaptive_policy_rule','adaptive_entry_candidate','market_regime'):
+                rec[field]=row.get(field)
             if payload['session']=='regular':
                 rec['measurement_version']=MEASUREMENT_VERSION
                 rec['measurement_session_close']=datetime.combine(day,session_close,NY).astimezone(timezone.utc).isoformat()
@@ -403,36 +428,57 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
             if updates:
                 learning_store.upsert_many(updates)
                 state['last_bar_evaluation']=now.isoformat()
-        if not price_fetcher:return
-        due=[];active=[]
+        # Evaluate stable history at the completed close on or before the
+        # calendar horizon (7/30 days); never substitute a later live quote.
+        active=[];due=[];calendar_cache={}
         for rec in rows:
-            if rec.get('record_type')!='scheduled_checkpoint' or rec.get('strategy_version')!=strategy_version:continue
+            if rec.get('market_session')!='regular':continue
+            try:
+                trade_day=date.fromisoformat(rec['trade_date'])
+                close_at=datetime.fromisoformat(rec['measurement_session_close'])
+            except (KeyError,TypeError,ValueError):continue
             elapsed=now.timestamp()-float(rec.get('epoch') or 0)
-            # Entry timing is an intraday parameter.  Never pretend a first
-            # observation weeks later was the time of the move.
-            close_at=_session_close_utc(rec.get('trade_date'))
             if 0<=elapsed and now<=close_at:active.append(rec)
-            if 'ret_day_pct' not in rec and now>=close_at+timedelta(minutes=DAY_CLOSE_GRACE_MINUTES):due.append((rec,'day_close','day'))
-            for period,seconds in ((k,v) for k,v in PERIODS.items() if k!='day'):
-                if f'ret_{period}_pct' not in rec and elapsed>=seconds:due.append((rec,'period',period))
-        sample_market=bool(active) and now.timestamp()-state['last_market_sample_epoch']>=MARKET_SAMPLE_SECONDS
-        targets=active if sample_market else []
-        symbols=sorted({r.get('ticker') for r,_,_ in due if r.get('ticker')}|{r.get('ticker') for r in targets if r.get('ticker')})
-        if not symbols:return
-        prices=await price_fetcher(symbols)
+            feed=rec.get('data_feed')
+            if feed not in ('iex','sip'):continue
+            for horizon,offset in (('day',0),('week',7),('month',30)):
+                if rec.get(f'{horizon}_evaluation_source')=='fixed_calendar_close_v1':continue
+                end_day=trade_day+timedelta(days=offset)
+                # Wait until the target date is fully elapsed (except day).
+                if (offset and now.astimezone(NY).date()<=end_day) or (not offset and now<close_at+timedelta(minutes=20)):continue
+                if offset:
+                    if end_day not in calendar_cache:
+                        calendar_cache[end_day]=await fetch_market_calendar(end_day-timedelta(days=7),end_day)
+                    calendar=calendar_cache[end_day]
+                    if not calendar:continue
+                    target=max(calendar)
+                else:target=trade_day.isoformat()
+                due.append((rec,horizon,target,feed))
         close_groups={}
-        for rec,kind,_ in due:
-            if kind=='day_close':close_groups.setdefault(rec.get('trade_date'),set()).add(rec.get('ticker'))
+        for rec,horizon,target,feed in due:
+            close_groups.setdefault((target,feed),set()).add(rec['ticker'])
         official={}
-        for trade_date,group in close_groups.items():official[trade_date]=await _official_closes(sorted(x for x in group if x),trade_date)
+        for (target,feed),symbols in sorted(close_groups.items(),reverse=True)[:12]:
+            try:official[target,feed]=await _official_closes(sorted(symbols),target,feed)
+            except Exception:continue
         changed={}
-        for rec,kind,horizon in due:
-            price=_number((official.get(rec.get('trade_date')) or {}).get(rec.get('ticker'))) if kind=='day_close' else _number(prices.get(rec.get('ticker')))
+        for rec,horizon,target,feed in due:
+            price=_number((official.get((target,feed)) or {}).get(rec['ticker']))
             signal=_number(rec.get('signal_price'))
-            if price is None or signal is None or signal<=0:continue
-            rec[f'p_{horizon}']=round(price,4);rec[f'ret_{horizon}_pct']=round((price/signal-1)*100,3);rec[f'evaluated_{horizon}_at']=now.isoformat()
-            if kind=='day_close':rec['day_evaluation_source']='alpaca_iex_completed_daily_bar'
+            if price is None or signal is None or price<=0 or signal<=0:continue
+            # Preserve old measurements for audit, whilst replacing unreliable
+            # period values only once a fixed-date close is verified.
+            if f'ret_{horizon}_pct' in rec:
+                rec.setdefault(f'legacy_ret_{horizon}_pct',rec[f'ret_{horizon}_pct'])
+            rec[f'p_{horizon}']=round(price,4)
+            rec[f'ret_{horizon}_pct']=round((price/signal-1)*100,3)
+            rec[f'evaluated_{horizon}_at']=now.isoformat()
+            rec[f'{horizon}_evaluation_source']='fixed_calendar_close_v1'
+            rec[f'{horizon}_evaluation_trade_date']=target
             changed[id(rec)]=rec
+        sample_market=bool(price_fetcher and active) and now.timestamp()-state['last_market_sample_epoch']>=MARKET_SAMPLE_SECONDS
+        targets=active if sample_market else []
+        prices=await price_fetcher(sorted({r['ticker'] for r in targets})) if targets else {}
         if sample_market:
             for rec in targets:
                 price=_number(prices.get(rec.get('ticker')));signal=_number(rec.get('signal_price'))
@@ -446,7 +492,7 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
                 rec['observed_peak_return_pct']=round((float(rec.get('observed_peak_price'))/signal-1)*100,3)
                 rec['observed_trough_return_pct']=round((float(rec.get('observed_trough_price'))/signal-1)*100,3)
             state['last_market_sample_epoch']=now.timestamp()
-        for rec in changed.values():learning_store.upsert(rec)
+        if changed:learning_store.upsert_many(list(changed.values()))
         state['last_evaluation']=now.isoformat()
 
     def summary():
@@ -462,7 +508,7 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         # for the headline success rate so frequent repeat scans do not inflate
         # the sample or change its measurement window.
         first_regular_top10=_first_regular_top10(rows)
-        independent_top10=[(r,15,_number(r.get('ret15m_pct'))) for r in first_regular_top10 if _number(r.get('ret15m_pct')) is not None]
+        independent_top10=[(r,15,verified_15m_return(r)) for r in first_regular_top10 if verified_15m_return(r) is not None]
         features=[]
         for key,label in [(x['key'],x['label']) for x in _criteria({})]:
             vals=[ret for r,_,ret in independent_top10 if any(c.get('key')==key and c.get('passed') for c in r.get('criteria') or [])]
@@ -473,11 +519,11 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         def cohort(items):
             vals=[ret for _,_,ret in items]
             return {'signals':len(vals),'positive_rate_pct':round(100*sum(v>0 for v in vals)/len(vals),1) if vals else None,'target1_rate_pct':round(100*sum(v>=1 for v in vals)/len(vals),1) if vals else None,'target2_rate_pct':round(100*sum(v>=2 for v in vals)/len(vals),1) if vals else None,'stop_rate_pct':round(100*sum(v<=-1 for v in vals)/len(vals),1) if vals else None,'avg_return_pct':round(sum(vals)/len(vals),3) if vals else None}
-        predictive=[x for x in evaluated if x[0].get('is_predictive_signal') or x[0].get('stage') in {'pre_breakout','early_breakout'}]
-        fallback=[x for x in evaluated if x not in predictive]
+        predictive=[x for x in independent_top10 if x[0].get('is_predictive_signal') is True]
+        fallback=[x for x in independent_top10 if x not in predictive]
         shadow_eligible=[x for x in evaluated if (x[0].get('shadow_profile') or {}).get('research_eligible')]
         shadow_other=[x for x in evaluated if x not in shadow_eligible]
-        shadow_v3=[x for x in evaluated if (x[0].get('shadow_profile') or {}).get('version')=='shadow-opportunity-entry-v3']
+        shadow_v3=[x for x in independent_top10 if (x[0].get('shadow_profile') or {}).get('version')=='shadow-opportunity-entry-v3']
         # Repeated scans of one ticker on one trading day are correlated.  The
         # precision target therefore uses only its first eligible observation.
         independent=[];seen_units=set()
@@ -494,7 +540,7 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         for symbol in sorted({r.get('ticker') for r in rows if r.get('ticker')}):
             own=[r for r in rows if r.get('ticker')==symbol];item={'symbol':symbol,'signals':len(own)}
             for period in PERIODS:
-                vals=[_number(r.get(f'ret_{period}_pct')) for r in own];vals=[v for v in vals if v is not None]
+                vals=[_number(r.get(f'ret_{period}_pct')) for r in own if r.get(f'{period}_evaluation_source')=='fixed_calendar_close_v1'];vals=[v for v in vals if v is not None]
                 item[period]={'samples':len(vals),'success_pct':round(100*sum(v>0 for v in vals)/len(vals),1) if vals else None,'avg_return_pct':round(sum(vals)/len(vals),3) if vals else None}
             peaks=[_number(r.get('minutes_to_peak')) for r in own];troughs=[_number(r.get('minutes_to_trough')) for r in own]
             peaks=[x for x in peaks if x is not None];troughs=[x for x in troughs if x is not None]
@@ -504,7 +550,7 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         missed=sum(sum(bool(r.get(f'missed{m}m')) for m in HORIZONS) for r in rows)
         independent_cohort=cohort(independent_top10)
         all_signal_cohort=cohort(evaluated)
-        return {'has_data':bool(rows),'source':'scheduled_point_in_time_forward_validation','storage':learning_store.status(),'strategy_version':strategy_version,'signals':len(rows),'evaluated':n,'all_checkpoint_evaluated':len(evaluated),'pending':len(first_regular_top10)-n,'missed_measurement_windows':missed,'success_rate_pct':independent_cohort['positive_rate_pct'],'target1_rate_pct':independent_cohort['target1_rate_pct'],'target2_rate_pct':independent_cohort['target2_rate_pct'],'expectancy_r':independent_cohort['avg_return_pct'],'all_checkpoint_metrics':all_signal_cohort,'headline_metric':{'cohort':'first Top-10 observation per ticker per trade date during regular trading','horizon_minutes':15,'independent_samples':n,'positive_signals':sum(ret>0 for _,_,ret in independent_top10)},'cohorts':{'predictive':cohort(predictive),'watch_fallback':cohort(fallback),'shadow_entry_eligible':cohort(shadow_eligible),'shadow_other':cohort(shadow_other),'independent_top10_15m':independent_cohort,'fixed_minute_top10_15m':cohort(fixed_top10)},'precision_research':{'target_positive_rate_pct':70,'measurement_horizon_minutes':15,'minimum_independent_samples':MIN_VALIDATION_SAMPLES,'independent_entry_signals':cohort(independent),'with_fresh_catalyst':cohort([x for x in independent if x[0].get('catalyst_present')]),'without_fresh_catalyst':cohort([x for x in independent if not x[0].get('catalyst_present')]),'opening_lane':cohort(opening_v3),'intraday_ignition_lane':cohort(ignition_v3),'independence_rule':'first eligible signal per ticker per trade date','ready':len(independent)>=MIN_VALIDATION_SAMPLES},'shadow_research':{'version':'shadow-opportunity-entry-v3','production_effect':False,'hypothesis':'Require reliable acceleration, tradable dollar liquidity and acceptable spread; measure fresh catalyst separately; keep extreme conditions observable but veto entry.'},'universe_size':len({r.get('ticker') for r in rows}),'feature_learning':features,'recent_signals':recent,'stock_performance':stock_performance,'horizons_minutes':list(HORIZONS),'periods':PERIOD_LABELS,'checkpoint_health':{'captured':state.get('last_capture'),'missed':state.get('missed_checkpoints'),'grace_minutes':CHECKPOINT_GRACE_MINUTES},'validation':{'ready':ready,'minimum_samples':MIN_VALIDATION_SAMPLES,'chronological_point_in_time':True,'measurement_version':MEASUREMENT_VERSION,'fixed_minute_samples':len(fixed_top10),'legacy_snapshot_samples':n-len(fixed_top10),'weights_changed':False,'production_weights_unchanged':True,'legacy_records_excluded':len(all_rows)-len(rows)},'definitions':{'score':'התאמה לשיטה, לא הסתברות הצלחה','success_rate':'תשואה חיובית אחרי 15 דקות; האות הראשון לכל מניה בשעות המסחר','target1':'עלייה של 1% לפחות אחרי 15 דקות','target2':'עלייה של 2% לפחות אחרי 15 דקות','day':'מחיר סגירה רשמי של יום המסחר','timing':'זמן מהאות עד לשיא ולשפל שנצפו במהלך חלון המסחר'}}
+        return {'has_data':bool(rows),'source':'scheduled_point_in_time_forward_validation','storage':learning_store.status(),'strategy_version':strategy_version,'signals':len(rows),'evaluated':n,'all_checkpoint_evaluated':len(evaluated),'pending':len(first_regular_top10)-n,'missed_measurement_windows':missed,'success_rate_pct':independent_cohort['positive_rate_pct'],'target1_rate_pct':independent_cohort['target1_rate_pct'],'target2_rate_pct':independent_cohort['target2_rate_pct'],'expectancy_r':independent_cohort['avg_return_pct'],'all_checkpoint_metrics':all_signal_cohort,'headline_metric':{'cohort':'first Top-10 observation per ticker per trade date during regular trading','horizon_minutes':15,'independent_samples':n,'positive_signals':sum(ret>0 for _,_,ret in independent_top10)},'cohorts':{'predictive':cohort(predictive),'watch_fallback':cohort(fallback),'shadow_entry_eligible':cohort(shadow_eligible),'shadow_other':cohort(shadow_other),'independent_top10_15m':independent_cohort,'fixed_minute_top10_15m':cohort(fixed_top10)},'precision_research':{'target_positive_rate_pct':70,'measurement_horizon_minutes':15,'minimum_independent_samples':MIN_VALIDATION_SAMPLES,'independent_entry_signals':cohort(independent),'with_fresh_catalyst':cohort([x for x in independent if x[0].get('catalyst_present')]),'without_fresh_catalyst':cohort([x for x in independent if not x[0].get('catalyst_present')]),'opening_lane':cohort(opening_v3),'intraday_ignition_lane':cohort(ignition_v3),'independence_rule':'first eligible signal per ticker per trade date','ready':len(independent)>=MIN_VALIDATION_SAMPLES},'shadow_research':{'version':'shadow-opportunity-entry-v3','production_effect':False,'hypothesis':'Require reliable acceleration, tradable dollar liquidity and acceptable spread; measure fresh catalyst separately; keep extreme conditions observable but veto entry.'},'universe_size':len({r.get('ticker') for r in rows}),'feature_learning':features,'recent_signals':recent,'stock_performance':stock_performance,'horizons_minutes':list(HORIZONS),'periods':PERIOD_LABELS,'checkpoint_health':{'captured':state.get('last_capture'),'missed':state.get('missed_checkpoints'),'grace_minutes':CHECKPOINT_GRACE_MINUTES},'validation':{'ready':ready,'minimum_samples':MIN_VALIDATION_SAMPLES,'chronological_point_in_time':True,'measurement_version':MEASUREMENT_VERSION,'fixed_minute_samples':len(fixed_top10),'legacy_snapshot_samples':sum(_number(r.get('ret15m_pct')) is not None and r.get('measurement_version')!=MEASUREMENT_VERSION for r in first_regular_top10),'weights_changed':False,'production_weights_unchanged':True,'legacy_records_excluded':len(all_rows)-len(rows)},'definitions':{'score':'התאמה לשיטה, לא הסתברות הצלחה','success_rate':'תשואה חיובית אחרי 15 דקות; האות הראשון לכל מניה בשעות המסחר','target1':'עלייה של 1% לפחות אחרי 15 דקות','target2':'עלייה של 2% לפחות אחרי 15 דקות','day':'מחיר סגירה רשמי של יום המסחר','timing':'זמן מהאות עד לשיא ולשפל שנצפו במהלך חלון המסחר'}}
 
 
     async def fetch_market_calendar(start_day,end_day):

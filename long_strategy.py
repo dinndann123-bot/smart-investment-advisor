@@ -1,6 +1,7 @@
 import asyncio
 import math
 import statistics
+from zoneinfo import ZoneInfo
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -148,6 +149,9 @@ async def _fetch_symbol(client,symbol,headers,feed,years):
     rows=[]
     for b in (r.json() or {}).get("bars") or []:
         c=_f(b.get("c"));h=_f(b.get("h"));v=_f(b.get("v"));t=str(b.get("t") or "")[:10]
+        # Do not treat a still-forming daily candle as a completed close.
+        ny=end.astimezone(ZoneInfo("America/New_York"))
+        if t>=ny.date().isoformat() and (ny.hour,ny.minute)<(16,20):continue
         if c and h and t:rows.append({"d":t,"c":c,"h":h,"v":v or 0})
     return rows
 
@@ -245,7 +249,9 @@ def install_long_strategy(app, namespace=None):
     @app.get("/api/strategy/long/validate")
     async def validate_long_strategy(years:int=Query(6,ge=4,le=10),symbols:int=Query(len(CORE_UNIVERSE),ge=10,le=len(CORE_UNIVERSE)),refresh:bool=Query(False)):
         now=datetime.now(timezone.utc)
-        if not refresh and _CACHE.get("value") and _CACHE.get("at") and (now-_CACHE["at"]).total_seconds()<_CACHE_TTL:
+        ny=now.astimezone(ZoneInfo("America/New_York"))
+        cache_key=(years,symbols,ny.date().isoformat(),(ny.hour,ny.minute)>=(16,20))
+        if not refresh and _CACHE.get("key")==cache_key and _CACHE.get("value") and _CACHE.get("at") and (now-_CACHE["at"]).total_seconds()<_CACHE_TTL:
             out=dict(_CACHE["value"]);out["cached"]=True;return out
         data,feed=await fetch_all(years);spy=data.get("SPY",[]);events=[];current=[]
         eligible=CORE_UNIVERSE[:symbols]
@@ -263,7 +269,7 @@ def install_long_strategy(app, namespace=None):
             "score_buckets_1m":_bucket(test,"success_1m"),"score_buckets_3m":_bucket(test,"success_3m"),"score_buckets_12m":_bucket(test,"success_12m"),"current_candidates":current,"test_events":test,
             "improvements":["overextension penalty","momentum acceleration/deceleration","relative strength vs SPY","relative strength vs sector ETF","market regime filter","max 3 picks per sector","SPY excess-return measurement"],
             "limitations":["Price/volume data are point-in-time; historical fundamentals/news are not yet in the score.","Universe is broader but still maintained today, so survivorship bias is reduced but not eliminated."],"generated_at":now.isoformat(),"cached":False}
-        _CACHE.update({"at":now,"value":out});return out
+        _CACHE.update({"at":now,"value":out,"key":cache_key});return out
 
     @app.get("/api/strategy/long/time-travel")
     async def long_time_travel(as_of:str=Query("2021-11-30"),top:int=Query(10,ge=3,le=20)):

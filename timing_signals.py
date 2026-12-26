@@ -24,7 +24,7 @@ def _entry_gate(row):
         'volume_acceleration':burst is not None and burst>=1.5,
         'liquid_baseline':volume is not None and baseline is not None and volume>=1000 and baseline>=1000,
         'dollar_liquidity':dollars is not None and dollars>=1_000_000,
-        'tradable_spread':spread is not None and spread<=75,
+        'tradable_spread':spread is not None and 0<=spread<=75,
         'price_floor':price is not None and price>=1,
         'move_available':used is not None and used<92,
         'range_position':position is not None and .08<=position<=.97,
@@ -59,6 +59,9 @@ def annotate_and_record(rows, learning_store, scan_id, observed_at=None):
         entry=next((x for x in events if x.get('event_type')=='entry'),None)
         exit_event=next((x for x in events if x.get('event_type')=='exit'),None)
         passed,checks=_entry_gate(row)
+        if row.get('adaptive_policy_status')=='validated':
+            checks['validated_adaptive_filter']=row.get('adaptive_entry_candidate') is True
+            passed=passed and checks['validated_adaptive_filter']
         signal='watch';reason='ממתין לאישור מלא של תנאי הכניסה'
         if entry and not exit_event and price is not None:
             entry_price=_number(entry.get('price'))

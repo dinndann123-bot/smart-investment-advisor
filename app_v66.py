@@ -1,23 +1,6 @@
-import urllib.request
-_STABLE='https://raw.githubusercontent.com/dinndann123-bot/smart-investment-advisor/13fe48cbb4886fe2ad95a37712562c03a17fc035/app_v66.py'
-_code=urllib.request.urlopen(_STABLE,timeout=30).read().decode('utf-8')
-# The pinned upstream websocket handler leaves a disconnected client task exception
-# unobserved. Make the smallest possible source-level correction before compiling.
-_ws_old='''            async def keep_client():
-                while True:
-                    # We do not need commands from the browser yet, but reading detects disconnects.
-                    await client_ws.receive_text()'''
-_ws_new='''            async def keep_client():
-                try:
-                    while True:
-                        # We do not need commands from the browser yet, but reading detects disconnects.
-                        await client_ws.receive_text()
-                except WebSocketDisconnect:
-                    return'''
-if _ws_old in _code:
-    _code=_code.replace(_ws_old,_ws_new,1)
-else:
-    print('WEBSOCKET_DISCONNECT_PATCH_NOT_APPLIED: upstream source changed',flush=True)
+from pathlib import Path
+_STABLE=str(Path(__file__).with_name('app_v66_base.py'))
+_code=Path(_STABLE).read_text(encoding='utf-8')
 exec(compile(_code,_STABLE,'exec'),globals(),globals())
 
 # v6.6.7: forward-validation journal. Records every Top-10 signal and measures subsequent live prices.
@@ -31,7 +14,7 @@ try:
  _route=next((r for r in app.routes if getattr(r,'path',None)=='/api/scanner/day' and 'GET' in getattr(r,'methods',set())),None)
  _base_scanner=scanner_v666
  try:
-  _signal_journal=deque(learning_store.load(3000),maxlen=3000)
+  _signal_journal=deque(learning_store.load_by_type('scanner_signal')[-3000:],maxlen=3000)
   print(f'LEARNING_STORE_LOADED backend={learning_store.backend()} signals={len(_signal_journal)}',flush=True)
  except Exception as _store_load_error:
   _signal_journal=deque(maxlen=3000)
@@ -59,19 +42,9 @@ try:
    if p>0:out[s]=p
   return out
  async def _evaluate_due():
-  now=time.time();due=[]
-  for rec in list(_signal_journal):
-   for m in _horizons:
-    k=f'p{m}m'
-    if k not in rec and now-rec['epoch']>=m*60:due.append((rec,m))
-  if not due:return
-  syms=sorted({r['ticker'] for r,_ in due});px=await _future_prices(syms)
-  for rec,m in due:
-   p=px.get(rec['ticker'])
-   if p:
-    rec[f'p{m}m']=round(p,4);rec[f'ret{m}m_pct']=round((p/rec['signal_price']-1)*100,3)
-    try:learning_store.upsert(rec)
-    except Exception as _store_update_error:print(f'LEARNING_STORE_UPDATE_ERROR {type(_store_update_error).__name__}',flush=True)
+  # Legacy snapshots are not fixed-horizon observations. Do not mutate or
+  # overwrite the canonical scheduled checkpoint journal.
+  return
  async def scanner_v667(top:int=10,candidates:int=40):
   response=await _base_scanner(top=top,candidates=candidates)
   try:

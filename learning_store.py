@@ -123,14 +123,14 @@ def upsert_many(rows):
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(signal_id) DO UPDATE
                 SET payload=excluded.payload,record_type=excluded.record_type,updated_at=CURRENT_TIMESTAMP""",args)
 
-def load_long_daily(limit=10000):
+def load_long_daily(limit=None):
     initialize()
     if DATABASE_URL:
         with _pg() as con:
-            rows=con.execute("SELECT payload FROM long_daily_predictions ORDER BY signal_epoch,trade_date,ticker LIMIT %s",(limit,)).fetchall()
+            rows=con.execute("SELECT payload FROM long_daily_predictions ORDER BY signal_epoch,trade_date,ticker"+(" LIMIT %s" if limit is not None else ""), (limit,) if limit is not None else ()).fetchall()
     else:
         with sqlite3.connect(SQLITE_PATH) as con:
-            rows=con.execute("SELECT payload FROM long_daily_predictions ORDER BY signal_epoch,trade_date,ticker LIMIT ?",(limit,)).fetchall()
+            rows=con.execute("SELECT payload FROM long_daily_predictions ORDER BY signal_epoch,trade_date,ticker"+(" LIMIT ?" if limit is not None else ""), (limit,) if limit is not None else ()).fetchall()
     out=[]
     for (payload,) in rows:
         try:out.append(payload if isinstance(payload,dict) else json.loads(payload))

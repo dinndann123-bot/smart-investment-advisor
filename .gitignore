@@ -5,3 +5,6 @@ __pycache__/
 venv/
 backtest_results.sqlite3
 market_cache/
+
+learning_signals.sqlite3
+signal_journal.sqlite3
