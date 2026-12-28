@@ -290,6 +290,7 @@ def _capture_rejection(payload, label, now):
     if len(rows)<10:return 'fewer_than_ten_rows',None
     if payload.get('session')!=expected:return 'wrong_scan_session',None
     if payload.get('data_source')!='Alpaca':return 'wrong_data_source',None
+    if payload.get('snapshot_failure_count'):return 'incomplete_market_universe',None
     if len({r.get('ticker') for r in rows[:10]})!=10:return 'duplicate_tickers',None
     for rank,r in enumerate(rows[:10],1):
         feed=r.get('data_feed')
@@ -367,7 +368,12 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
             return
         if not session_close or ny.time()>=session_close:return
         started=utcnow()
-        response=await scanner_engine(top=10,candidates=120)
+        try:
+            response=await asyncio.wait_for(scanner_engine(top=10,candidates=120),timeout=75)
+        except Exception as exc:
+            state['last_error']=f'checkpoint_scanner_error:{type(exc).__name__}'
+            _log_capture(label,{},started,utcnow(),'scanner_error',error_type=type(exc).__name__)
+            return
         payload=json.loads(response.body.decode('utf-8')) if hasattr(response,'body') else response
         now=utcnow();ny=now.astimezone(NY)
         if ny.date()!=day or ny.time()>=session_close or _checkpoint_due(ny,set())!=label:
@@ -670,7 +676,9 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
             await capture(label)
             captured=refresh_checkpoint_state(utcnow().astimezone(NY))
         saved=bool(label and state['last_capture'].get(label)==ny.date().isoformat())
-        return {'checkpoint_due':bool(label),'checkpoint':label,'captured':saved,'last_capture':state.get('last_capture',{}),'missed_checkpoints':state.get('missed_checkpoints',[]),'last_error':state.get('last_error'),'strategy_version':strategy_version}
+        result={'checkpoint_due':bool(label),'checkpoint':label,'captured':saved,'last_capture':state.get('last_capture',{}),'missed_checkpoints':state.get('missed_checkpoints',[]),'last_error':state.get('last_error'),'strategy_version':strategy_version}
+        print('CHECKPOINT_MONITOR '+json.dumps({'trade_date':ny.date().isoformat(),'calendar_available':close is not None,'trading_day':bool(close),'checkpoint_due':bool(label),'checkpoint':label,'captured':saved,'missed_checkpoints':result['missed_checkpoints'],'last_error':result['last_error']},separators=(',',':')),flush=True)
+        return result
 
     @app.get('/api/learning/weekly-summary')
     async def scheduled_weekly_summary(week_start:str=None,week_end:str=None):
@@ -792,3 +800,4 @@ def install_scheduled_learning(app, scanner_engine, learning_store, strategy_ver
         return {'has_data':bool(rows),'symbol':symbol,'signals':len(rows),'profile':profile,'rows':[{'date':r.get('trade_date'),'score':r.get('score'),'gap_pct':r.get('gap_pct'),'rvol_open':r.get('rvol'),'day_return_pct':_number(r.get('ret_day_pct')),'week_return_pct':_number(r.get('ret_week_pct')),'month_return_pct':_number(r.get('ret_month_pct')),'minutes_to_peak':_number(r.get('minutes_to_peak')),'minutes_to_trough':_number(r.get('minutes_to_trough'))} for r in reversed(rows[-50:])],'validation':data.get('validation'),'definitions':data.get('definitions')}
 
     return state
+

@@ -147,6 +147,11 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
                     "records": [existing[t] for t in ordered_tickers if t in existing],
                     "message": "התחזית היומית כבר ננעלה; לא מחליפים תחזית קיימת."}
 
+        if existing:
+            # Never combine partially saved historical snapshots with later
+            # rankings or prices; the incomplete cohort is not a valid forecast.
+            raise HTTPException(409,"תחזית חלקית קודמת נשמרה כהיסטוריה ואינה ניתנת להשלמה בדיעבד")
+
         # Do not let arbitrary browser input define the future evaluation cohort.
         from long_strategy import _CACHE
         canonical=(_CACHE.get("value") or {}).get("current_candidates") or []
@@ -203,11 +208,19 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
         if len(merged) != LONG_PICK_COUNT or any(t not in merged for t in ordered_tickers):
             valid_count = sum(t in merged for t in ordered_tickers)
             raise HTTPException(503, f"נמצאו נתונים תקינים רק ל־{valid_count} מתוך 10 מניות שנבחרו; התחזית לא ננעלה")
-        for ticker in ordered_tickers:
-            if ticker not in existing:
-                _save_first_snapshot(merged[ticker])
+        saver=getattr(store,"insert_long_daily_batch_once",None)
+        if not callable(saver):
+            raise HTTPException(503,"שמירה אטומית של תחזית יומית אינה זמינה")
+        inserted=saver([merged[ticker] for ticker in ordered_tickers])
         saved = {r.get("ticker"): r for r in _all_records() if r.get("trade_date") == trade_date}
-        return {"ok": True, "created": len(created), "already_captured": False, "trade_date": trade_date,
+        if len(saved)!=LONG_PICK_COUNT or any(t not in saved or saved[t].get("rank")!=i
+            or saved[t].get("strategy_version")!="long_strategy_point_in_time_v1"
+            or saved[t].get("long_strategy_as_of_trade_date")!=as_of_by_ticker[t]
+            or _finite(saved[t].get("long_term_score")) is None
+            or round(_finite(saved[t].get("long_term_score")),1)!=score_by_ticker[t]
+            for i,t in enumerate(ordered_tickers,1)):
+            raise HTTPException(409,"התחזית נשמרה על ידי תהליך אחר; הרשימה לא השתנתה")
+        return {"ok": True, "created": inserted, "already_captured": inserted==0, "trade_date": trade_date,
                 "forecast_definition": "ממוצע תשואות הסגירה של 5 ימי המסחר המלאים הקודמים, מוגבל ל־±5%",
                 "records": [saved[t] for t in ordered_tickers if t in saved]}
 
@@ -354,3 +367,4 @@ def install_long_daily_learning(app, store, market_module, quote_fetcher=None):
                 "records": records}
 
     return {"installed": True, "ticker_count": LONG_PICK_COUNT, "forecast": "prior five completed daily returns", "captures_current_strategy_picks": True, "automatic_capture_after_sip_delay": True, "automatic_close_evaluation": True}
+

@@ -171,8 +171,42 @@ def insert_long_daily_once(row):
             con.execute("""INSERT INTO long_daily_predictions(trade_date,ticker,signal_epoch,payload)
                 VALUES(?,?,?,?) ON CONFLICT(trade_date,ticker) DO NOTHING""",args)
 
+
+def insert_long_daily_batch_once(rows):
+    """Save an immutable ten-stock daily cohort in a single transaction.
+
+    If any rows already exist, do not merge or overwrite them. A previously
+    incomplete cohort stays historical rather than being mixed with later
+    signals. No schema changes or data deletion are required.
+    """
+    rows=list(rows)
+    dates={r.get("trade_date") for r in rows}
+    if (len(rows)!=10 or len(dates)!=1 or None in dates
+        or len({r.get("ticker") for r in rows})!=10 or not all(r.get("ticker") for r in rows)
+        or {r.get("rank") for r in rows}!=set(range(1,11))):
+        raise ValueError("invalid ten-stock daily cohort")
+    day=next(iter(dates))
+    initialize()
+    args=[(day,r["ticker"],float(r.get("epoch") or 0),
+           json.dumps(r,ensure_ascii=False,separators=(",",":"))) for r in rows]
+    if DATABASE_URL:
+        with _pg() as con, con.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("long_daily:"+day,))
+            cur.execute("SELECT COUNT(*) FROM long_daily_predictions WHERE trade_date=%s",(day,))
+            if cur.fetchone()[0]:return 0
+            cur.executemany("""INSERT INTO long_daily_predictions(trade_date,ticker,signal_epoch,payload)
+                VALUES(%s,%s,%s,%s::jsonb)""",args)
+    else:
+        with sqlite3.connect(SQLITE_PATH) as con:
+            con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT COUNT(*) FROM long_daily_predictions WHERE trade_date=?",(day,)).fetchone()[0]:return 0
+            con.executemany("""INSERT INTO long_daily_predictions(trade_date,ticker,signal_epoch,payload)
+                VALUES(?,?,?,?)""",args)
+    return len(rows)
+
 def status():
     try:
         return {"backend":backend(),"durable":durable(),"stored_signals":count(),"scheduled_checkpoints":count("scheduled_checkpoint"),"connected":True}
     except Exception as exc:
         return {"backend":backend(),"durable":False,"stored_signals":0,"connected":False,"error":type(exc).__name__}
+

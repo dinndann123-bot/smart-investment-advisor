@@ -14,7 +14,7 @@ MIN_DEEP_CANDIDATES = 80
 MAX_CACHE_AGE_SEC = AUTO_SCAN_INTERVAL_SEC + SCAN_TIMEOUT_SEC
 
 NO_TRADE_STATES = {"no_premarket_sip_trades", "insufficient_clock_baseline"}
-STALE_STATES = {"previous_session_snapshot", "waiting_for_premarket"}
+STALE_STATES = {"previous_session_snapshot", "waiting_for_premarket", "stale_enriched_price"}
 DATA_FAILURE_STATES = {"market_data_error", "feed_error", "request_failed", "rate_limited"}
 NY = ZoneInfo("America/New_York")
 
@@ -55,8 +55,8 @@ def install_async_scanner(app, scanner_engine, clock=None):
         sample = payload.get("diagnostic_sample") or []
         statuses = [x.get("data_freshness_status") for x in sample if x.get("data_freshness_status")]
         sessions = [x.get("market_session") for x in sample if x.get("market_session")]
-        live_rows = sum(1 for x in sample if (x.get("todayBars") or x.get("today_bars_count") or 0) > 0 or x.get("market_timestamp_current_day") is True)
-        failures = sum(1 for s in statuses if s in DATA_FAILURE_STATES)
+        live_rows = sum(1 for x in sample if x.get("data_freshness_status") not in STALE_STATES | DATA_FAILURE_STATES | NO_TRADE_STATES and ((x.get("todayBars") or x.get("today_bars_count") or 0) > 0 or x.get("market_timestamp_current_day") is True))
+        failures = sum(1 for s in statuses if s in DATA_FAILURE_STATES) + int(payload.get("snapshot_failure_count") or 0)
         no_trades = sum(1 for s in statuses if s in NO_TRADE_STATES)
         stale = sum(1 for s in statuses if s in STALE_STATES)
         waiting_for_delay = False

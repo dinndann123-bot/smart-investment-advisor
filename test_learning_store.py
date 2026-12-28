@@ -30,6 +30,29 @@ class LearningStoreHistoryTests(unittest.TestCase):
             finally:
                 learning_store.SQLITE_PATH=previous_path
 
+    def test_long_daily_cohort_saves_all_or_none_and_preserves_first_capture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            previous_path=learning_store.SQLITE_PATH
+            previous_url=learning_store.DATABASE_URL
+            learning_store.SQLITE_PATH=Path(folder)/"learning.sqlite3"
+            learning_store.DATABASE_URL=""
+            try:
+                day="2026-12-28"
+                rows=[{"trade_date":day,"ticker":f"T{i}","rank":i+1,"epoch":100} for i in range(10)]
+                with self.assertRaises(ValueError):
+                    learning_store.insert_long_daily_batch_once(rows[:-1])
+                self.assertEqual(learning_store.count_long_daily(),0)
+                self.assertEqual(learning_store.insert_long_daily_batch_once(rows),10)
+                self.assertEqual(learning_store.insert_long_daily_batch_once([{**r,"epoch":200} for r in rows]),0)
+                self.assertEqual(learning_store.load_long_daily(),sorted(rows,key=lambda r:r["ticker"]))
+                partial={"trade_date":"2026-12-29","ticker":"T0","rank":1,"epoch":300}
+                learning_store.insert_long_daily_once(partial)
+                self.assertEqual(learning_store.insert_long_daily_batch_once([{**r,"trade_date":"2026-12-29"} for r in rows]),0)
+                self.assertEqual(learning_store.count_long_daily(),11)
+            finally:
+                learning_store.SQLITE_PATH=previous_path
+                learning_store.DATABASE_URL=previous_url
+
     def test_legacy_store_migrates_and_type_history_is_not_crowded_out(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"learning.sqlite3"
@@ -67,3 +90,4 @@ class LearningStoreHistoryTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

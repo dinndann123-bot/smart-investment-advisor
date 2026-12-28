@@ -5,6 +5,31 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi.responses import JSONResponse
 NY=ZoneInfo('America/New_York'); STRATEGY_VERSION='strategy-learning-v7.0-liquidity-adaptive'
+
+
+def clock_session(now):
+ now=now.astimezone(NY)
+ if now.weekday()>=5:return 'closed'
+ m=now.hour*60+now.minute
+ if 240<=m<570:return 'premarket'
+ if 570<=m<960:return 'regular'
+ if 960<=m<1200:return 'afterhours'
+ return 'closed'
+
+
+def market_timestamp_is_current(value,now,feed):
+ """A recent trade from the previous session is not a current-session quote."""
+ try:
+  stamp=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+  if stamp.tzinfo is None:return False
+  stamp=stamp.astimezone(NY);now=now.astimezone(NY)
+ except (TypeError,ValueError):return False
+ if stamp.date()!=now.date() or clock_session(stamp)!=clock_session(now):return False
+ if clock_session(now)=='closed':return False
+ age=(now-stamp).total_seconds()
+ return -2<=age<=(1200 if feed=='delayed_sip' else 180)
+
+
 def install_local_scanner(app):
  key=(os.getenv('ALPACA_API_KEY') or os.getenv('ALPACA_KEY') or '').strip(); secret=(os.getenv('ALPACA_SECRET_KEY') or os.getenv('ALPACA_SECRET') or '').strip(); regular_feed=(os.getenv('ALPACA_FEED') or 'iex').strip()
  policy_cache={}
@@ -15,30 +40,17 @@ def install_local_scanner(app):
  def parse_ts(v):
   try:return datetime.fromisoformat(str(v).replace('Z','+00:00')).astimezone(NY)
   except:return None
- def session(now):
-  if now.weekday()>=5:return 'closed'
-  m=now.hour*60+now.minute
-  if 240<=m<570:return 'premarket'
-  if 570<=m<960:return 'regular'
-  if 960<=m<1200:return 'afterhours'
-  return 'closed'
+ def session(now):return clock_session(now)
  def scan_feed(now):
   # Extended hours use consolidated delayed SIP on the Basic plan. At the
   # regular-session boundary switch deterministically to a live-capable feed.
   if session(now) in {'premarket','afterhours'}:return 'delayed_sip'
   return 'sip' if regular_feed=='sip' else 'iex'
  def bars_feed(snapshot_feed):return 'sip' if snapshot_feed=='delayed_sip' else snapshot_feed
- def fresh(ts,now,feed):
-  z=parse_ts(ts)
-  if not z or z.date()!=now.date():return False
-  age=(now-z).total_seconds()
-  # Delayed SIP events reach us about 15 minutes after the trade; allow five
-  # minutes of transport/quiet-market tolerance, but never accept an old
-  # same-day snapshot as current. IEX/SIP regular-session quotes must be fresh.
-  max_age=20*60 if feed=='delayed_sip' else 180
-  return -60<=age<=max_age
+ def fresh(ts,now,feed):return market_timestamp_is_current(ts,now,feed)
  async def assets():
   async with httpx.AsyncClient(timeout=15) as c:r=await c.get('https://paper-api.alpaca.markets/v2/assets',headers=hdr(),params={'asset_class':'us_equity','status':'active'})
+  r.raise_for_status()
   out=[]
   if r.status_code<400:
    bad=('preferred','depositary share','depositary shares','warrant','rights','unit ',' units','note due','notes due')
@@ -47,16 +59,16 @@ def install_local_scanner(app):
     if re.fullmatch(r'[A-Z]{1,5}',s) and not any(x in n for x in bad) and a.get('tradable') and ex in {'NASDAQ','NYSE','AMEX','ARCA','BATS'} and not any(x in n for x in (' etf','exchange traded',' fund','ishares','spdr ','vanguard ','invesco ')):out.append({'ticker':s,'name':a.get('name'),'exchange':ex})
   return out
  async def snaps(symbols,feed):
-  out={};sem=asyncio.Semaphore(8)
+  out={};failures=[];sem=asyncio.Semaphore(8)
   async with httpx.AsyncClient(timeout=12) as c:
    async def one(ch):
     async with sem:
      try:
       r=await c.get('https://data.alpaca.markets/v2/stocks/snapshots',headers=hdr(),params={'symbols':','.join(ch),'feed':feed})
-      if r.status_code<400:out.update(r.json() or {})
-     except Exception:pass
+      r.raise_for_status();out.update(r.json() or {})
+     except Exception as exc:failures.append(type(exc).__name__)
    await asyncio.gather(*(one(symbols[i:i+100]) for i in range(0,len(symbols),100)))
-  return out
+  return out,len(failures)
  def basic(m,s,now,feed):
   lt=s.get('latestTrade') or {};lq=s.get('latestQuote') or {};mb=s.get('minuteBar') or {};db=s.get('dailyBar') or {};pb=s.get('prevDailyBar') or {};mts=lt.get('t') or mb.get('t')
   if not fresh(mts,now,feed):return None
@@ -124,8 +136,8 @@ def install_local_scanner(app):
     if symbol not in symbols or symbol in out or not relevant(symbol,item) or published is None or published>now:continue
     out[symbol]={'catalyst_present':True,'catalyst_age_minutes':round(age,1) if age is not None else None,'catalyst_headline':item.get('headline'),'catalyst_source':item.get('source')}
   return out
- def enrich(r,bar_result):
-  bs,bar_error=bar_result;now=datetime.now(timezone.utc).astimezone(NY);by={}
+ def enrich(r,bar_result,now):
+  bs,bar_error=bar_result;by={}
   for b in bs:
    z=parse_ts(b.get('t'))
    if z:by.setdefault(z.date(),[]).append((z,b))
@@ -179,7 +191,8 @@ def install_local_scanner(app):
  async def scanner(top:int=10,candidates:int=40):
   ts=datetime.now(timezone.utc);now=ts.astimezone(NY);sess=session(now);feed=scan_feed(now);bf=bars_feed(feed);sid=f"{ts.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}";wanted=10;print(f'LOCAL_SCANNER_START scan_id={sid} session={sess} snapshot_feed={feed} bars_feed={bf}',flush=True)
   if sess=='closed':return JSONResponse({'results':[],'session':'closed','data_source':'Alpaca','strategy_version':STRATEGY_VERSION,'generated_at':ts.isoformat(),'scan_id':sid,'complete_top10':False,'diagnostic_sample':[]},headers={'Cache-Control':'no-store'})
-  aa=await assets();ss=await snaps(sorted({x['ticker'] for x in aa}|{'SPY','QQQ'}),feed);pool=[];stale=0
+  aa=await assets();ss,snapshot_failures=await snaps(sorted({x['ticker'] for x in aa}|{'SPY','QQQ'}),feed);pool=[];stale=0
+  if not aa or not ss and snapshot_failures:raise RuntimeError('market data unavailable')
   indexes={}
   for symbol in ('SPY','QQQ'):
    x=basic({'ticker':symbol},ss.get(symbol) or {},now,feed)
@@ -193,9 +206,12 @@ def install_local_scanner(app):
   pool.sort(key=qrank,reverse=True);pred=[];watch=[];ext=[];en=[];seen=set()
   async with httpx.AsyncClient(timeout=25,limits=httpx.Limits(max_connections=6,max_keepalive_connections=6)) as c:
    for cap in (80,120,180):
-    batch=[x for x in pool[:min(cap,len(pool))] if x['ticker'] not in seen];bm=await batch_bars([x['ticker'] for x in batch],c,feed) if batch else {};rows=[enrich(dict(x),bm.get(x['ticker'],([],None))) for x in batch]
+    batch=[x for x in pool[:min(cap,len(pool))] if x['ticker'] not in seen];bm=await batch_bars([x['ticker'] for x in batch],c,feed) if batch else {};rows=[enrich(dict(x),bm.get(x['ticker'],([],None)),now) for x in batch]
     for x in rows:
-     seen.add(x['ticker']);en.append(x);sc,st=rank(x);x.update({'breakout_stage':st,'score':max(0,min(100,round(sc))),'forward_rank':round(sc,2),'candidate_type':'prediction' if st in {'pre_breakout','early_breakout'} else 'learning_observation','strategy_version':STRATEGY_VERSION,'scan_id':sid,'generated_at':ts.isoformat()});({'already_extended':ext,'watch':watch}.get(st,pred)).append(x)
+     seen.add(x['ticker']);en.append(x)
+     if not fresh(x.get('market_timestamp'),now,feed):
+      x['data_freshness_status']='stale_enriched_price';continue
+     sc,st=rank(x);x.update({'breakout_stage':st,'score':max(0,min(100,round(sc))),'forward_rank':round(sc,2),'candidate_type':'prediction' if st in {'pre_breakout','early_breakout'} else 'learning_observation','strategy_version':STRATEGY_VERSION,'scan_id':sid,'generated_at':ts.isoformat()});({'already_extended':ext,'watch':watch}.get(st,pred)).append(x)
     pred.sort(key=lambda x:({'pre_breakout':2,'early_breakout':1}.get(x['breakout_stage'],0),x['forward_rank']),reverse=True);print(f'LOCAL_SCANNER_EXPAND scan_id={sid} session={sess} snapshot_feed={feed} bars_feed={bf} fresh_pool={len(pool)} stale_filtered={stale} deep={len(en)} predictive={len(pred)} watch={len(watch)} extended={len(ext)} cap={cap}',flush=True)
     if len(pred)>=wanted:break
   diag=sorted(en,key=lambda x:(f(x.get('rvol_raw')),-f(x.get('bars_count'))),reverse=True)[:10]
@@ -269,8 +285,9 @@ def install_local_scanner(app):
    timing_events=annotate_and_record(sel,learning_store,sid,ts)
    timing_events+=monitor_active_positions(pool,learning_store,sid,ts)
   except Exception as e:print(f'TIMING_SIGNAL_ERROR {type(e).__name__}',flush=True)
-  payload={'results':sel,'adaptive_policy':policy,'market_regime':market_regime,'market_index_change_pct':indexes,'timing_events_recorded':len(timing_events),'timing_version':'timing-signals-v1','watch_observations':sorted(watch,key=lambda x:x['forward_rank'],reverse=True)[:30],'extended_observations':ext[:30],'diagnostic_sample':diag,'assets_scanned':len(aa),'snapshots_received':len(ss),'stale_snapshots_filtered':stale,'fresh_market_pool':len(pool),'deep_candidates':len(en),'forward_candidate_count':len(pred),'predictive_top10_count':len(predictive),'watch_fallback_count':len(fallback),'requested_top':wanted,'complete_top10':len(sel)>=wanted,'strategy_version':STRATEGY_VERSION,'scan_id':sid,'generated_at':ts.isoformat(),'session':sess,'data_source':'Alpaca','feed':feed,'bars_feed':bf,'data_delay_minutes':15 if feed=='delayed_sip' else 0,'ranking_status':'session-aware-quality-tiered-top10','candidate_semantics':'forward-first;verified-catalyst-bounded;large-gap-penalized;predictive-first-then-explicit-watch-fallback;already-extended-excluded','cache_policy':'no-store','quality_guard':{'fresh_snapshot_required':True,'batched_bars':True,'delayed_sip_snapshots':feed=='delayed_sip','historical_sip_bars':bf=='sip','historical_sip_safety_minutes':16,'rvol_cap':25,'minimum_baseline_volume':1000,'unreliable_rvol_excluded_from_predictive':True,'watch_fallbacks_explicitly_labeled':True,'same_effective_clock_baseline':True}}
+  payload={'results':sel,'adaptive_policy':policy,'market_regime':market_regime,'market_index_change_pct':indexes,'timing_events_recorded':len(timing_events),'timing_version':'timing-signals-v1','watch_observations':sorted(watch,key=lambda x:x['forward_rank'],reverse=True)[:30],'extended_observations':ext[:30],'diagnostic_sample':diag,'assets_scanned':len(aa),'snapshots_received':len(ss),'snapshot_failure_count':snapshot_failures,'stale_snapshots_filtered':stale,'fresh_market_pool':len(pool),'deep_candidates':len(en),'forward_candidate_count':len(pred),'predictive_top10_count':len(predictive),'watch_fallback_count':len(fallback),'requested_top':wanted,'complete_top10':len(sel)>=wanted,'strategy_version':STRATEGY_VERSION,'scan_id':sid,'generated_at':ts.isoformat(),'session':sess,'data_source':'Alpaca','feed':feed,'bars_feed':bf,'data_delay_minutes':15 if feed=='delayed_sip' else 0,'ranking_status':'session-aware-quality-tiered-top10','candidate_semantics':'forward-first;verified-catalyst-bounded;large-gap-penalized;predictive-first-then-explicit-watch-fallback;already-extended-excluded','cache_policy':'no-store','quality_guard':{'fresh_snapshot_required':True,'batched_bars':True,'delayed_sip_snapshots':feed=='delayed_sip','historical_sip_bars':bf=='sip','historical_sip_safety_minutes':16,'rvol_cap':25,'minimum_baseline_volume':1000,'unreliable_rvol_excluded_from_predictive':True,'watch_fallbacks_explicitly_labeled':True,'same_effective_clock_baseline':True}}
   print(f'LOCAL_SCANNER_DONE scan_id={sid} session={sess} snapshot_feed={feed} bars_feed={bf} assets={len(aa)} snaps={len(ss)} fresh={len(pool)} stale_filtered={stale} results={len(sel)} predictive={len(pred)} complete={payload["complete_top10"]}',flush=True);return JSONResponse(payload,headers={'Cache-Control':'no-store','X-Scanner-Version':STRATEGY_VERSION,'X-Scan-Id':sid,'X-Market-Feed':feed,'X-Bars-Feed':bf})
  old=next((r for r in app.routes if getattr(r,'path',None)=='/api/scanner/day' and 'GET' in getattr(r,'methods',set())),None)
  if old:app.router.routes.remove(old)
  app.add_api_route('/api/scanner/day',scanner,methods=['GET'],name='scanner_day_local');print('LOCAL_SCANNER_INSTALLED no_runtime_exec=true delayed_snapshots=true historical_sip_bars=true batched_bars=true',flush=True);return scanner
+
