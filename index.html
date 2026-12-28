@@ -1213,13 +1213,16 @@ async function refreshDayScanner(manual=false){
    // The asynchronous scanner returns HTTP 202 with an empty result while
    // a real scan is still running. This is not a zero-candidate result.
    if(j.scan_pending && !(j.results||[]).length){
+     // Never keep previous-session selections on screen during a fresh scan.
+     dayData=[];renderTables();renderHome();
+     window.__CANONICAL_DAY_SNAPSHOT__=null;
      if(st){st.textContent="הסריקה מתבצעת — ממתין לתוצאות אמת";st.className="live-badge live-delayed";}
-     for(let attempt=0;attempt<15;attempt++){
+     for(let attempt=0;attempt<45;attempt++){
        await new Promise(resolve=>setTimeout(resolve,2000));
        const poll=await fetch("/api/scanner/day/status",{cache:"no-store"});
        if(!poll.ok)continue;
        const state=await poll.json();
-       if(state.result && Array.isArray(state.result.results) && state.result.results.length){j=state.result;break;}
+       if(state.scanner_job?.status==="complete" && state.result && Array.isArray(state.result.results)){j=state.result;break;}
        if(state.scanner_job?.status==="error")throw new Error(state.scanner_job.error||"Scanner failed");
      }
      if(j.scan_pending){

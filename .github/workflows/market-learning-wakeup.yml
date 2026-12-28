@@ -5,97 +5,39 @@ on:
     branches: [main]
     paths:
       - 'scheduled_learning.py'
+      - 'scanner_async_v67.py'
+      - 'market_session_monitor.py'
       - '.github/workflows/market-learning-wakeup.yml'
   schedule:
-    # Explicit UTC for both New York UTC offsets. The app selects the real
-    # NY checkpoint and never backdates a missed capture. Earlier/redundant
-    # wakes allow for the GitHub queue and Render's cold start.
-    - cron: '42,52,57 11,12 * * 1-5'
-    - cron: '1 12,13 * * 1-5'
-    - cron: '7,16,22,26,34,41,46 13,14 * * 1-5'
-    - cron: '2,8,16,43,53,58 14,15 * * 1-5'
-    - cron: '2 15,16 * * 1-5'
-    - cron: '12,22,27,31 17,18 * * 1-5'
-    - cron: '23 20 * * 1-5'
-    - cron: '23 21 * * 1-5'
+    # Redundant starts for both NY offsets. Once active, the monitor polls
+    # actual due-checkpoint and readiness endpoints instead of trusting cron
+    # delivery to arrive in a three-minute capture window.
+    - cron: '7,37 11-21 * * 1-5'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  wake:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Wake scheduler and verify the daily audit
-        shell: bash
-        env:
-          RUN_SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          set -euo pipefail
-          base='https://smart-investment-advisor-yjtz.onrender.com'
-          ny_day="$(TZ=America/New_York date +%F)"
-          ny_offset="$(TZ=America/New_York date +%z)"
-          ny_time="$(TZ=America/New_York date +%H%M)"
-          audit=false
-          case "${RUN_SCHEDULE:-}" in
-            '23 20 * * 1-5'|'23 21 * * 1-5')
-              if [[ "$RUN_SCHEDULE:$ny_offset" == '23 20 * * 1-5:-0400' ||
-                    "$RUN_SCHEDULE:$ny_offset" == '23 21 * * 1-5:-0500' ]]; then
-                if (( 10#$ny_time < 1620 )); then
-                  echo "Not auditing before the local post-close window: $ny_day $ny_time."
-                  exit 0
-                fi
-                audit=true
-              else
-                echo 'Skipping audit for the inactive New York offset.'
-                exit 0
-              fi
-              ;;
-            '')
-              ;; # Push and manual smoke checks may run at any time.
-            *)
-              # Do not wake the server outside capture windows. Times are
-              # checked on the runner, not assumed from a possibly late cron.
-              minutes=$((10#${ny_time:0:2} * 60 + 10#${ny_time:2:2}))
-              if ! (( (minutes >= 460 && minutes <= 483) ||
-                      (minutes >= 545 && minutes <= 588) ||
-                      (minutes >= 600 && minutes <= 618) ||
-                      (minutes >= 642 && minutes <= 663) ||
-                      (minutes >= 790 && minutes <= 813) )); then
-                echo "Scheduled wake arrived outside a New York capture window: $ny_time."
-                exit 0
-              fi
-              ;;
-          esac
+concurrency:
+  group: market-learning-session-monitor
+  cancel-in-progress: false
 
-          capture="$(curl --fail --silent --show-error --retry 2 --retry-delay 5 --max-time 65 \
-            -X POST "$base/api/learning/capture-due")"
-          python -c '
-          import json, sys
-          d=json.load(sys.stdin)
-          print(json.dumps(d))
-          assert not d.get("checkpoint_due") or d.get("captured") is True, "due checkpoint was not saved"
-          if not d.get("checkpoint_due"):
-              print("Wake only; this request did not prove a capture.")
-          ' <<<"$capture"
-          if [[ "$audit" != true ]]; then exit 0; fi
-          report="$(curl --fail --silent --show-error --max-time 90 \
-            "$base/api/learning/session-audit?trade_date=$ny_day")"
-          NY_DAY="$ny_day" python -c '
-          import json, os, sys
-          d=json.load(sys.stdin); day=os.environ["NY_DAY"]
-          assert d.get("trade_date")==day, "incorrect audit date"
-          if d.get("status")=="no_market_session" and d.get("calendar_source")=="alpaca_calendar":
-              print("No market session according to Alpaca calendar.")
-              sys.exit(0)
-          assert d.get("status")=="closed", "audit requires a confirmed closed session: "+str(d.get("status"))
-          storage=d.get("storage") or {}
-          assert storage.get("durable") is True and storage.get("connected") is True, "durable storage unavailable"
-          print(json.dumps({k:d[k] for k in ("trade_date","expected_checkpoints","missing_checkpoints","batches","fixed_minute_evaluated_15m","independent_fixed_minute_evaluated_15m")}))
-          expected=set(d.get("expected_checkpoints",[]))
-          saved={b["checkpoint"] for b in d.get("batches",[]) if b.get("rows")==10}
-          assert expected and saved==expected, "missing durable checkpoints: "+str(sorted(expected-saved))
-          assert d.get("independent_fixed_minute_evaluated_15m",0)>=10, "fewer than ten distinct regular-session 15-minute evaluations"
-          ' <<<"$report"
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check live readiness, capture due checkpoints, and audit close
+        run: python3 -u market_session_monitor.py
+  continuation:
+    # A GitHub-hosted runner cannot cover the whole 8h+ NY research window.
+    # Continue on a fresh runner, but the script exits outside that window.
+    needs: monitor
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Continue bounded monitoring and audit if still in session
+        run: python3 -u market_session_monitor.py

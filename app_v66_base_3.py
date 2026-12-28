@@ -150,8 +150,17 @@ async def _verify_alpaca_credentials(key: str, secret: str, feed: str):
     return details
 
 
+def _require_local_alpaca_settings():
+    # These legacy endpoints were designed for local installs. A public
+    # Render deployment must use server-managed environment variables and
+    # must not let an anonymous visitor overwrite or clear credentials.
+    if os.getenv("RENDER", "").lower() == "true" or os.getenv("RENDER_SERVICE_ID"):
+        raise HTTPException(status_code=403, detail="הגדרות Alpaca מנוהלות בשרת Render.")
+
+
 @app.post("/api/settings/alpaca/test")
 async def test_alpaca_settings(payload: Dict[str, Any] = Body(...)):
+    _require_local_alpaca_settings()
     key=str(payload.get("api_key") or "").strip()
     secret=str(payload.get("secret_key") or "").strip()
     feed=str(payload.get("feed") or "iex").strip().lower()
@@ -165,6 +174,7 @@ async def test_alpaca_settings(payload: Dict[str, Any] = Body(...)):
 
 @app.post("/api/settings/alpaca/save")
 async def save_alpaca_settings(payload: Dict[str, Any] = Body(...)):
+    _require_local_alpaca_settings()
     key=str(payload.get("api_key") or "").strip()
     secret=str(payload.get("secret_key") or "").strip()
     feed=str(payload.get("feed") or "iex").strip().lower()
@@ -190,6 +200,7 @@ async def save_alpaca_settings(payload: Dict[str, Any] = Body(...)):
 
 @app.delete("/api/settings/alpaca")
 async def clear_alpaca_settings():
+    _require_local_alpaca_settings()
     _write_env_values({"ALPACA_API_KEY":"","ALPACA_SECRET_KEY":"","ALPACA_FEED":"iex"})
     _reload_runtime_config()
     return {"ok":True,"message":"מפתחות Alpaca נמחקו מהמחשב המקומי."}
@@ -2359,3 +2370,4 @@ install_strategy_validation(app)
 # EXPLOSION_LEARNING_V1
 from explosion_learning import install_explosion_learning
 install_explosion_learning(app)
+
