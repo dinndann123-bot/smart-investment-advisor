@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 NY = ZoneInfo("America/New_York")
 MEASURE = "opening15_measurement_v1"
 CAPTURE = "opening15_live_candidate_v1"
+SIP_MEASURE = "opening15_sip_measurement_v1"
 DAYS = 60
 COST_PCT = 0.20  # illustrative round-trip friction, not an observed spread
 RULES = ("all", "positive_momentum", "moderate_momentum", "momentum_liquid", "near_high")
@@ -104,7 +105,7 @@ def eligible(f, rule):
     return False
 
 
-def measurement(source, bars, day, now, live=None):
+def measurement(source, bars, day, now, live=None, feed="iex"):
     start,end = slot(day,30),slot(day,44)
     op,close = bars.get(start,{}).get("o"),bars.get(end,{}).get("c")
     f=features(bars,start)
@@ -116,11 +117,12 @@ def measurement(source, bars, day, now, live=None):
         entry=utcstamp(live.get("entry_at"))
         if decision and entry and slot(day,37)<=decision<slot(day,40) and decision<entry<=end:
             live_return=ret(bars.get(entry,{}).get("o"),close)
-    return {"record_type":MEASURE,"scan_id":MEASURE+":"+source["scan_id"],"source_scan_id":source["scan_id"],
+    kind=SIP_MEASURE if feed=="sip" else MEASURE
+    return {"record_type":kind,"scan_id":kind+":"+source["scan_id"],"source_scan_id":source["scan_id"],
             "ticker":source["ticker"],"rank":source["rank"],"trade_date":day,
             "epoch":start.timestamp(),"signal_time":source["signal_time"],"checkpoint":source["checkpoint"],
             "quality_tier":source.get("quality_tier"),"is_predictive_signal":source.get("is_predictive_signal") is True,
-            "feed":"iex","open_at":start.isoformat(),"close_bar_at":end.isoformat(),
+            "feed":feed,"open_at":start.isoformat(),"close_bar_at":end.isoformat(),
             "open_price":num(op),"close_price":num(close),"opening_return_pct":ret(op,close),
             "features":f,"research_entry_at":slot(day,37).isoformat(),
             "research_return_pct":ret(research_entry,close) if f else None,
@@ -137,8 +139,8 @@ def metric(values, cost=0):
             "target1_hits":sum(v>=1 for v in good),"target1_pct":round(100*sum(v>=1 for v in good)/n,1) if n else None}
 
 
-def summarize(selected, measured, live_records):
-    bykey={(r["trade_date"],r["ticker"],r["source_scan_id"]):r for r in measured if r.get("feed")=="iex" and r.get("source_scan_id") and r.get("trade_date") and r.get("ticker")}
+def summarize(selected, measured, live_records, feed="iex"):
+    bykey={(r["trade_date"],r["ticker"],r["source_scan_id"]):r for r in measured if r.get("feed")==feed and r.get("source_scan_id") and r.get("trade_date") and r.get("ticker")}
     rows=[]
     for day,batch in selected.items():
         for src in batch:
@@ -168,7 +170,7 @@ def summarize(selected, measured, live_records):
     winners=sorted([r for r in rows if (num(r.get("opening_return_pct")) or 0)>0],
                    key=lambda r:r["opening_return_pct"],reverse=True)[:10]
     return {"available":True,"window":"09:30–09:45 America/New_York","lookback_calendar_days":DAYS,
-            "source":"Alpaca IEX exact 1-minute bars; saved preopen Top-10",
+            "source":f"Alpaca {feed.upper()} exact 1-minute bars; saved preopen Top-10","feed":feed,
             "metric":metric([r.get("opening_return_pct") for r in rows]),
             "predictive":metric([r.get("opening_return_pct") for r in rows if r["is_predictive_signal"]]),
             "watch":metric([r.get("opening_return_pct") for r in rows if not r["is_predictive_signal"]]),
@@ -185,12 +187,12 @@ def summarize(selected, measured, live_records):
             "latest_candidates":sorted(live_records,key=lambda r:(r.get("trade_date",""),r.get("signal_time","")),reverse=True)[:10]}
 
 
-async def fetch_bars(symbols, start, end):
+async def fetch_bars(symbols, start, end, feed="iex"):
     key=(os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_KEY") or "").strip()
     secret=(os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_SECRET") or "").strip()
     if not key or not secret: raise RuntimeError("missing market credentials")
     params={"symbols":",".join(sorted(set(symbols))),"timeframe":"1Min","start":start.isoformat(),
-            "end":(end+timedelta(seconds=1)).isoformat(),"feed":"iex","adjustment":"raw","limit":1000}
+            "end":(end+timedelta(seconds=1)).isoformat(),"feed":feed,"adjustment":"raw","limit":1000}
     data={}
     async with httpx.AsyncClient(timeout=15) as client:
         for _ in range(4):
@@ -208,16 +210,28 @@ async def fetch_bars(symbols, start, end):
     raise RuntimeError("incomplete market-bar response")
 
 
-def install(app, store, bar_fetch=fetch_bars, clock=None):
+def install(app, store, bar_fetch=fetch_bars, clock=None, sip_fetch=None):
     clock=clock or (lambda:datetime.now(timezone.utc))
-    status={"last_run":None,"last_error":None,"processing":False}
+    status={"last_run":None,"last_error":None,"sip_error":None,"processing":False}
+    if sip_fetch is None and bar_fetch is fetch_bars:
+        async def sip_fetch(symbols,start,end):return await fetch_bars(symbols,start,end,feed="sip")
+    snapshot=None
     lock=asyncio.Lock()
     def load(kind,now):
         return store.load_by_type(kind,since_epoch=(now-timedelta(days=DAYS)).timestamp())
     def read(now):
         selected=cohorts(load("scheduled_checkpoint",now))
         return selected,load(MEASURE,now),load(CAPTURE,now)
+    def aggregate(now):
+        selected,measured,live=read(now)
+        result=summarize(selected,measured,live)
+        if sip_fetch:
+            sip=summarize(selected,load(SIP_MEASURE,now),[],feed="sip")
+            result["sip"]={k:sip[k] for k in ("metric","predictive","watch","preopen_0925","fallback_0800","daily",
+                "sessions","measured_sessions","pending_rows","missing_exact_rows","research","feed")}
+        return result
     async def refresh():
+        nonlocal snapshot
         if lock.locked():return
         async with lock:
             status["processing"]=True
@@ -256,11 +270,31 @@ def install(app, store, bar_fetch=fetch_bars, clock=None):
                                 live_keys.get((d,r["ticker"],r["scan_id"]))) for r in batch]
                     await asyncio.to_thread(store.upsert_many,updates)
                     print("OPENING15_RESEARCH "+d+" "+str(metric([r["opening_return_pct"] for r in updates])),flush=True)
-                if jobs:
-                    result=summarize(*(await asyncio.to_thread(read,clock())))
+                sip_jobs=[]
+                if sip_fetch:
+                    srows=await asyncio.to_thread(load,SIP_MEASURE,now)
+                    sids={(r["trade_date"],r["ticker"],r.get("source_scan_id")) for r in srows}
+                    # SIP consolidated history requires delayed access on Basic.
+                    for d,batch in reversed(list(selected.items())):
+                        if now<slot(d,45)+timedelta(minutes=17):continue
+                        if any((d,r["ticker"],r["scan_id"]) not in sids for r in batch):sip_jobs.append((d,batch))
+                    for d,batch in sip_jobs[:8]:
+                        try:
+                            sbars=await sip_fetch([r["ticker"] for r in batch],slot(d,30),slot(d,44))
+                            updates=[measurement(r,sbars.get(r["ticker"],{}),d,clock(),feed="sip") for r in batch]
+                            await asyncio.to_thread(store.upsert_many,updates)
+                            status["sip_error"]=None
+                            print("OPENING15_SIP_RESEARCH "+d+" "+str(metric([r["opening_return_pct"] for r in updates])),flush=True)
+                        except Exception as exc:
+                            status["sip_error"]=type(exc).__name__
+                            print("OPENING15_SIP_ERROR "+type(exc).__name__,flush=True)
+                            break
+                snapshot=await asyncio.to_thread(aggregate,clock())
+                if jobs or sip_jobs:
+                    result=snapshot
                     print("OPENING15_SUMMARY "+json.dumps({k:result[k] for k in (
                         "metric","predictive","watch","preopen_0925","fallback_0800","sessions",
-                        "measured_sessions","pending_rows","missing_exact_rows","research","live")},
+                        "measured_sessions","pending_rows","missing_exact_rows","research","live","sip") if k in result},
                         separators=(",",":")),flush=True)
                 status["last_error"]=None
                 status["last_run"]=clock().isoformat()
@@ -272,7 +306,7 @@ def install(app, store, bar_fetch=fetch_bars, clock=None):
     async def dashboard():
         try:
             now=clock()
-            data=summarize(*(await asyncio.to_thread(read,now)))
+            data=dict(snapshot) if snapshot is not None else await asyncio.to_thread(aggregate,now)
             data["processing"]=dict(status)
             return JSONResponse(data,headers={"Cache-Control":"no-store"})
         except Exception as exc:

@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from datetime import timedelta
 from fastapi import FastAPI
-from opening15 import cohorts, features, measurement, metric, summarize, slot, install, MEASURE, CAPTURE
+from opening15 import cohorts, features, measurement, metric, summarize, slot, install, MEASURE, CAPTURE, SIP_MEASURE
 
 DAY="2026-12-28"
 
@@ -69,6 +69,26 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(store.load_by_type(MEASURE)),10)
         self.assertFalse(store.load_by_type(CAPTURE))
         self.assertEqual(len(store.load_by_type("scheduled_checkpoint")),10)
+    async def test_sip_is_separate_and_delayed(self):
+        clock=[slot(DAY,50)]
+        store=Store(batch())
+        async def fetch(symbols,start,end):return {s:bars() for s in symbols}
+        async def sip(symbols,start,end):
+            return {s:{**bars(),slot(DAY,44):{"c":98}} for s in symbols}
+        engine=install(FastAPI(),store,fetch,clock=lambda:clock[0],sip_fetch=sip)
+        await engine["refresh"]()
+        self.assertEqual(len(store.load_by_type(MEASURE)),10)
+        self.assertEqual(len(store.load_by_type(SIP_MEASURE)),0)
+        clock[0]=slot(DAY,45)+timedelta(minutes=18)
+        await engine["refresh"]()
+        self.assertEqual(len(store.load_by_type(SIP_MEASURE)),10)
+        self.assertEqual(len(store.load_by_type(MEASURE)),10)
+        result=await engine["dashboard"]()
+        import json
+        d=json.loads(result.body)
+        self.assertEqual(d["metric"]["success_pct"],100)
+        self.assertEqual(d["sip"]["metric"]["success_pct"],0)
+
     async def test_live_forward_capture(self):
         clock=[slot(DAY,37)+timedelta(seconds=5)]
         store=Store(batch())

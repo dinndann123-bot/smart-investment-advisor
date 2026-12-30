@@ -24,21 +24,22 @@ function kpi(label,m){return '<div class="o15-kpi"><small>'+esc(label)+'</small>
 function display(){
  for(const el of document.querySelectorAll('.o15-body')){
   if(!data?.available){el.textContent=failed?'מחקר הפתיחה אינו זמין כרגע; לא מוצג ערך לא מאומת.':'טוען מחקר פתיחה…';continue;}
-  const m=data.metric||{},r=data.research||{},days=data.daily||[];
+  const useSip=Number(data.sip?.metric?.samples)>0, main=useSip?data.sip:data;
+  const m=main.metric||{},r=data.research||{},days=main.daily||[];
   const value=m.success_pct==null?0:Math.max(0,Math.min(100,Number(m.success_pct)));
   const bars=days.slice(-15).map(d=>{const p=d.cumulative?.success_pct;return '<div class="o15-bar" title="'+esc(d.date)+' · '+pct(p)+' · '+integer(d.cumulative?.samples)+' מדידות"><i style="height:'+(p==null?0:Math.max(2,Number(p)*.55))+'px;opacity:'+(p==null?0:1)+'"></i><small>'+esc(String(d.date).slice(5))+'</small></div>'}).join('');
   const candidates=data.latest_candidates||[];
   const latestDate=candidates[0]?.trade_date;
   const shortlist=candidates.filter(c=>c.trade_date===latestDate);
-  el.innerHTML='<div class="o15-main"><div class="o15-ring" role="img" aria-label="אחוז הצלחה ברבע הראשון '+pct(m.success_pct)+'" style="--p:'+value+'%"><b>'+pct(m.success_pct)+'</b></div><div class="o15-kpis">'+kpi('רשימות לפני פתיחה',m)+kpi('עלייה של 1% לפחות',{...m,success_pct:m.target1_pct,wins:m.target1_hits})+kpi('אותות חיזוי בלבד',data.predictive)+'</div></div>'+
-   '<div class="o15-note">נבדקו '+integer(m.samples)+' מתוך '+integer(m.signals)+' מניות ב־'+integer(data.measured_sessions)+' ימי מסחר (מתוך '+integer(data.sessions)+' עם רשימה שמורה). '+integer(data.pending_rows)+' ממתינים להשלמה, '+integer(data.missing_exact_rows)+' ללא מחיר מדידה מדויק. הצלחה = מחיר סיום הרבע גבוה ממחיר פתיחת הרבע, לפני עלויות. רשימות מעקב אינן פקודות מסחר.</div>'+
+  el.innerHTML='<div class="o15-main"><div class="o15-ring" role="img" aria-label="אחוז הצלחה ברבע הראשון '+pct(m.success_pct)+'" style="--p:'+value+'%"><b>'+pct(m.success_pct)+'</b></div><div class="o15-kpis">'+kpi('רשימות לפני פתיחה · '+(useSip?'SIP':'IEX'),m)+kpi('עלייה של 1% לפחות',{...m,success_pct:m.target1_pct,wins:m.target1_hits})+kpi('אותות חיזוי בלבד',main.predictive)+'</div></div>'+
+   '<div class="o15-note">נבדקו '+integer(m.samples)+' מתוך '+integer(m.signals)+' מועמדויות ב־'+integer(main.measured_sessions)+' ימי מסחר (מתוך '+integer(main.sessions)+' עם רשימה שמורה). '+integer(main.pending_rows)+' ממתינים להשלמה, '+integer(main.missing_exact_rows)+' ללא מחיר מדידה מדויק. הצלחה = מחיר סיום הרבע גבוה ממחיר פתיחת הרבע, לפני עלויות. רשימות מעקב אינן פקודות מסחר.</div>'+
    (bars?'<div class="o15-note">עקומת הצלחה מצטברת · עד 15 ימי תצפית אחרונים</div><div class="o15-bars">'+bars+'</div>':'')+
-   '<div class="o15-note">'+(data.processing?.last_error?'עדכון נתוני שוק נכשל זמנית; המדידות הקיימות נשמרו.':data.processing?.processing?'מתבצעת השלמת נתונים היסטוריים…':'נתוני IEX · '+integer(data.lookback_calendar_days)+' ימים קלנדריים')+'</div>'+
-   '<details><summary>מחקר הפתיחה והשוואת תנאים</summary><div class="o15-kpis">'+kpi('רשימת 09:25',data.preopen_0925)+kpi('גיבוי רשימת 08:00',data.fallback_0800)+kpi('רשימות מעקב',data.watch)+'</div>'+
-   '<p class="o15-note">השוואה היסטורית: מידע עד 09:35, מחיר כניסה ב־09:37, יציאה ב־09:45; אומדן עלות הלוך־חזור 0.20%. חלוקה לפי תאריכים: '+integer(r.train_days?.length)+' ימי אימון ו־'+integer(r.holdout_days?.length)+' ימי אימות. המחקר לא משנה את השיטה הפעילה ולא מבטיח ביצועים.</p>'+
+   '<div class="o15-note">'+(data.processing?.last_error?'עדכון נתוני שוק נכשל זמנית; המדידות הקיימות נשמרו.':data.processing?.sip_error?'SIP לא זמין כרגע; מדידות IEX מוצגות בנפרד.':data.processing?.processing?'מתבצעת השלמת נתונים היסטוריים…':'מקור המדידה: '+(useSip?'SIP מאוחד (היסטורי)':'IEX')+' · '+integer(data.lookback_calendar_days)+' ימים קלנדריים')+'</div>'+
+   '<details><summary>מחקר הפתיחה והשוואת תנאים</summary><div class="o15-kpis">'+kpi('רשימת 09:25',main.preopen_0925)+kpi('גיבוי רשימת 08:00',main.fallback_0800)+kpi('רשימות מעקב',main.watch)+kpi('השוואה מול IEX (זמין בזמן אמת)',data.metric)+'</div>'+
+   '<p class="o15-note">השוואה היסטורית על IEX (כמו המקור החי): מידע עד 09:35, מחיר כניסה ב־09:37, יציאה ב־09:45; אומדן עלות הלוך־חזור 0.20%. חלוקה לפי תאריכים: '+integer(r.train_days?.length)+' ימי אימון ו־'+integer(r.holdout_days?.length)+' ימי אימות. המחקר לא משנה את השיטה הפעילה ולא מבטיח ביצועים.</p>'+
    '<div class="o15-scroll"><table><thead><tr><th>תנאי</th><th>אימון</th><th>אימות (מדידות)</th><th>ממוצע באימות</th></tr></thead><tbody>'+((r.rules||[]).map(q=>'<tr><td>'+esc(names[q.rule]||q.rule)+'</td><td>'+pct(q.train?.success_pct)+'</td><td>'+pct(q.holdout?.success_pct)+' ('+integer(q.holdout?.samples)+')</td><td>'+pct(q.holdout?.mean_return_pct)+'</td></tr>').join(''))+'</tbody></table></div>'+
    '<p class="o15-note">מועמדות שננעלו בזמן אמת בחלון הפתיחה: '+integer(data.live?.samples)+' מדידות, '+pct(data.live?.success_pct)+' אחרי אומדן עלות. '+(shortlist.length?'תצפית אחרונה '+esc(latestDate)+': '+shortlist.map(c=>esc(c.ticker)).join(', '):'לא קיימת עדיין רשימת איתות מוקדם שמורה.')+'</p>'+
-   '<div class="o15-scroll"><table><thead><tr><th>מניה מובילה ברבע הראשון</th><th>תאריך</th><th>עלייה</th></tr></thead><tbody>'+((r.top_opening_gainers||[]).map(x=>'<tr><td>'+esc(x.ticker)+'</td><td>'+esc(x.trade_date)+'</td><td>'+pct(x.opening_return_pct)+'</td></tr>').join(''))+'</tbody></table></div></details>';
+   '<div class="o15-scroll"><table><thead><tr><th>מניה מובילה ברבע הראשון ('+(useSip?'SIP':'IEX')+')</th><th>תאריך</th><th>עלייה</th></tr></thead><tbody>'+(((main.research||r).top_opening_gainers||[]).map(x=>'<tr><td>'+esc(x.ticker)+'</td><td>'+esc(x.trade_date)+'</td><td>'+pct(x.opening_return_pct)+'</td></tr>').join(''))+'</tbody></table></div></details>';
  }
 }
 async function refresh(){
