@@ -381,3 +381,7 @@ _install_news_verification(app)
 
 from learning_inventory_api import install as _install_learning_inventory
 _install_learning_inventory(app)
+
+# Separate fixed opening-window research and success gauge (no trade execution).
+from opening15 import install as _install_opening15
+OPENING15 = _install_opening15(app, learning_store)
